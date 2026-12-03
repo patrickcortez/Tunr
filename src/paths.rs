@@ -107,6 +107,8 @@ pub struct WorkspaceConfig {
     pub playlists_dir: PathBuf,
     pub music_dir: PathBuf,
     #[serde(default)]
+    pub plugins_dir: Option<PathBuf>,
+    #[serde(default)]
     pub download_dest: Option<PathBuf>,
     #[serde(default)]
     pub search_limit: Option<usize>,
@@ -130,6 +132,8 @@ pub struct AppPaths {
     pub working_dir: PathBuf,
     pub config_path: PathBuf,
     pub themes_path: PathBuf,
+    pub plugins_dir: PathBuf,
+    pub plugins_config_path: PathBuf,
     pub playlists_dir: PathBuf,
     pub music_dir: PathBuf,
     pub library_path: PathBuf,
@@ -153,6 +157,8 @@ impl AppPaths {
             working_dir: data_dir.to_path_buf(),
             config_path: data_dir.join("config").join("config.json"),
             themes_path: data_dir.join("config").join("themes.json"),
+            plugins_dir: data_dir.join("plugins"),
+            plugins_config_path: data_dir.join("config").join("plugins.json"),
             playlists_dir: data_dir.join("playlists"),
             music_dir: data_dir.join("music"),
             library_path: data_dir.join("library.json"),
@@ -232,10 +238,15 @@ impl AppPaths {
             })
         })?;
 
+        let plugins_dir = cfg
+            .plugins_dir
+            .unwrap_or_else(|| cfg.working_dir.join("plugins"));
         Ok(Self {
             working_dir: cfg.working_dir,
             config_path: cfg.config_dir.join("config.json"),
             themes_path: cfg.config_dir.join("themes.json"),
+            plugins_dir,
+            plugins_config_path: cfg.config_dir.join("plugins.json"),
             library_path: cfg.playlists_dir.join("library.json"),
             playlists_dir: cfg.playlists_dir,
             music_dir: cfg.music_dir,
@@ -436,10 +447,12 @@ fn initialize_workspace_with_env_and_os(
     let config_dir = working_dir.join("config");
     let playlists_dir = working_dir.join("playlists");
     let music_dir = working_dir.join("music");
+    let plugins_dir = working_dir.join("plugins");
 
     fs::create_dir_all(&config_dir)?;
     fs::create_dir_all(&playlists_dir)?;
     fs::create_dir_all(&music_dir)?;
+    fs::create_dir_all(&plugins_dir)?;
 
     let workspace_cfg = WorkspaceConfig {
         version: WORKSPACE_CONFIG_VERSION,
@@ -447,6 +460,7 @@ fn initialize_workspace_with_env_and_os(
         config_dir: config_dir.clone(),
         playlists_dir,
         music_dir,
+        plugins_dir: Some(plugins_dir),
         download_dest: None,
         search_limit: None,
         search_provider: None,
@@ -806,6 +820,93 @@ pub fn resolve_themes_target_path(paths: Option<&AppPaths>) -> Result<PathBuf> {
     match paths {
         Some(p) => Ok(p.themes_path.clone()),
         None => resolve_global_themes_path(),
+    }
+}
+
+pub(crate) fn resolve_global_plugins_dir_with_os(
+    xdg_config_home: Option<OsString>,
+    home_dir: Option<PathBuf>,
+    os_config_dir: Option<PathBuf>,
+) -> Result<PathBuf> {
+    Ok(
+        resolve_config_root_with_os(xdg_config_home, home_dir, os_config_dir)?
+            .join("tunr")
+            .join("plugins"),
+    )
+}
+
+/// Resolve the global plugins directory (`<config_root>/tunr/plugins`).
+pub fn resolve_global_plugins_dir() -> Result<PathBuf> {
+    let xdg_config_home = std::env::var_os("XDG_CONFIG_HOME");
+    let home_dir = dirs::home_dir().or_else(|| std::env::var_os("HOME").map(PathBuf::from));
+    let os_config_dir = dirs::config_dir();
+    resolve_global_plugins_dir_with_os(xdg_config_home, home_dir, os_config_dir)
+}
+
+pub(crate) fn resolve_global_plugins_config_path_with_os(
+    xdg_config_home: Option<OsString>,
+    home_dir: Option<PathBuf>,
+    os_config_dir: Option<PathBuf>,
+) -> Result<PathBuf> {
+    Ok(
+        resolve_config_root_with_os(xdg_config_home, home_dir, os_config_dir)?
+            .join("tunr")
+            .join("plugins.json"),
+    )
+}
+
+/// Resolve the global plugin registry state file (`<config_root>/tunr/plugins.json`).
+pub fn resolve_global_plugins_config_path() -> Result<PathBuf> {
+    let xdg_config_home = std::env::var_os("XDG_CONFIG_HOME");
+    let home_dir = dirs::home_dir().or_else(|| std::env::var_os("HOME").map(PathBuf::from));
+    let os_config_dir = dirs::config_dir();
+    resolve_global_plugins_config_path_with_os(xdg_config_home, home_dir, os_config_dir)
+}
+
+/// Validate that a plugin identifier is safe for filenames and config keys (`[a-z0-9][a-z0-9_-]{0,63}`).
+pub fn is_valid_plugin_identifier(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return false;
+    }
+    if !bytes[0].is_ascii_lowercase() && !bytes[0].is_ascii_digit() {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
+/// Resolve the per-plugin JSON configuration file path for `plugin_name`.
+///
+/// Uses `<working-dir>/config/plugins/<plugin_name>.json` when a workspace is initialized,
+/// or `<config_root>/tunr/plugin-config/<plugin_name>.json` globally otherwise.
+pub fn resolve_plugin_config_path(
+    paths: Option<&AppPaths>,
+    plugin_name: &str,
+) -> Result<PathBuf> {
+    if !is_valid_plugin_identifier(plugin_name) {
+        return Err(TunrError::InvalidArg(format!(
+            "invalid plugin identifier '{plugin_name}'"
+        )));
+    }
+    let filename = format!("{plugin_name}.json");
+    if let Some(p) = paths {
+        let config_dir = p
+            .config_path
+            .parent()
+            .unwrap_or_else(|| p.working_dir.as_path());
+        Ok(config_dir.join("plugins").join(filename))
+    } else {
+        let xdg_config_home = std::env::var_os("XDG_CONFIG_HOME");
+        let home_dir = dirs::home_dir().or_else(|| std::env::var_os("HOME").map(PathBuf::from));
+        let os_config_dir = dirs::config_dir();
+        Ok(
+            resolve_config_root_with_os(xdg_config_home, home_dir, os_config_dir)?
+                .join("tunr")
+                .join("plugin-config")
+                .join(filename),
+        )
     }
 }
 
@@ -2081,6 +2182,7 @@ mod tests {
             config_dir: PathBuf::from("/tmp/ws/config"),
             playlists_dir: PathBuf::from("/tmp/ws/playlists"),
             music_dir: PathBuf::from("/tmp/ws/music"),
+            plugins_dir: None,
             download_dest: None,
             search_limit: None,
             search_provider: None,

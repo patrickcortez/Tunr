@@ -1,19 +1,28 @@
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::Path;
 
-use tunr::cli::{AddInput, Command, ListKind, PlayQuery, ThemeAction, parse_cli};
+use tunr::cli::{
+    AddInput, Command, ListKind, PlayQuery, PluginAction, ThemeAction, builtin_subcommand_names,
+    needs_plugin_discovery, parse_cli_with_plugins,
+};
 use tunr::error::{Result, TunrError};
 use tunr::ipc::{self, IpcRequest, PlaybackState, PlaybackStatus};
 use tunr::library::{DeleteOutcome, Library, PlayResolution, SongCandidate, UpdateSummary};
 use tunr::paths::{self, AppPaths};
+use tunr::plugin::registry::PluginRegistry;
+use tunr::plugin::{self, PluginExecOutcome};
 use tunr::theme::{DEFAULT_THEME_NAME, Theme, ThemesFile};
 use tunr::{daemon, download, download_tui, search, search_tui, tui};
 
 #[tokio::main]
 async fn main() {
-    if let Err(err) = run().await {
-        eprintln!("error: {err}");
-        std::process::exit(1);
+    match run().await {
+        Ok(0) => {}
+        Ok(code) => std::process::exit(code),
+        Err(err) => {
+            eprintln!("error: {err}");
+            std::process::exit(1);
+        }
     }
 }
 
@@ -27,12 +36,28 @@ where
         .map_err(|err| TunrError::Async(format!("blocking task failed: {err}")))?
 }
 
-async fn run() -> Result<()> {
-    let command = parse_cli()?;
+async fn run() -> Result<i32> {
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let plugin_registry = if needs_plugin_discovery(&raw_args) {
+        run_blocking(move || {
+            let paths_opt = match AppPaths::resolve() {
+                Ok(p) => Some(p),
+                Err(TunrError::NotInitialized(_)) => None,
+                Err(_) => None,
+            };
+            let builtins = builtin_subcommand_names();
+            Ok(PluginRegistry::discover(paths_opt.as_ref(), &builtins))
+        })
+        .await?
+    } else {
+        PluginRegistry::default()
+    };
+
+    let command = parse_cli_with_plugins(plugin_registry.active_commands())?;
     match command {
         Command::Version => {
             println!("tunr {}", env!("CARGO_PKG_VERSION"));
-            return Ok(());
+            return Ok(0);
         }
         Command::Init { path } => {
             let (cfg, paths) = run_blocking(move || {
@@ -60,11 +85,13 @@ async fn run() -> Result<()> {
             println!("  Playlists: {}", paths.playlists_dir.display());
             println!("  Library:   {}", paths.library_path.display());
             println!("  Music:     {}", paths.music_dir.display());
-            return Ok(());
+            println!("  Plugins:   {}", paths.plugins_dir.display());
+            return Ok(0);
         }
         Command::Daemon(overrides) => {
             let paths = run_blocking(move || overrides.resolve_paths()).await?;
-            return daemon::run_daemon(&paths).await;
+            daemon::run_daemon(&paths).await?;
+            return Ok(0);
         }
         Command::Search(opts) => {
             let saving_defaults = opts.set_limit.is_some()
@@ -102,7 +129,7 @@ async fn run() -> Result<()> {
                     println!("Saved default download format: {format}");
                 }
                 if opts.query.is_empty() && !opts.download {
-                    return Ok(());
+                    return Ok(0);
                 }
             }
 
@@ -176,7 +203,8 @@ async fn run() -> Result<()> {
                 } else {
                     Some(opts.query)
                 };
-                return search_tui::run_search_tui(initial_query, cfg).await;
+                search_tui::run_search_tui(initial_query, cfg).await?;
+                return Ok(0);
             }
 
             if opts.query.is_empty() {
@@ -185,10 +213,11 @@ async fn run() -> Result<()> {
                         .to_string(),
                 ));
             }
-            return search_tui::run_search_plain(&opts.query, cfg).await;
+            search_tui::run_search_plain(&opts.query, cfg).await?;
+            return Ok(0);
         }
         Command::Theme(action) => {
-            return run_blocking(move || {
+            run_blocking(move || {
                 let paths_opt = match AppPaths::resolve() {
                     Ok(p) => Some(p),
                     Err(TunrError::NotInitialized(_)) => None,
@@ -207,18 +236,77 @@ async fn run() -> Result<()> {
                     &mut err_out,
                 )
             })
-            .await;
+            .await?;
+            return Ok(0);
+        }
+        Command::Plugin(action) => {
+            run_blocking(move || {
+                let paths_opt = match AppPaths::resolve() {
+                    Ok(p) => Some(p),
+                    Err(TunrError::NotInitialized(_)) => None,
+                    Err(err) => return Err(err),
+                };
+                let stdout = std::io::stdout();
+                let mut out = stdout.lock();
+                execute_plugin_action(action, paths_opt.as_ref(), &plugin_registry, &mut out)
+            })
+            .await?;
+            return Ok(0);
+        }
+        Command::PluginCommand {
+            plugin_name,
+            command_name,
+            raw_args,
+            parsed_args,
+            requires_workspace,
+        } => {
+            let cmd_meta = plugin_registry
+                .find_command(&plugin_name, &command_name)
+                .cloned()
+                .ok_or_else(|| {
+                    TunrError::NotFound(format!(
+                        "plugin command '{command_name}' from '{plugin_name}' is no longer available"
+                    ))
+                })?;
+
+            let paths_opt = if requires_workspace {
+                Some(run_blocking(AppPaths::resolve).await?)
+            } else {
+                run_blocking(|| match AppPaths::resolve() {
+                    Ok(p) => Ok(Some(p)),
+                    Err(TunrError::NotInitialized(_)) => Ok(None),
+                    Err(err) => Err(err),
+                })
+                .await?
+            };
+
+            let handle = tokio::runtime::Handle::current();
+            let outcome = run_blocking(move || {
+                plugin::execute_plugin_command(&cmd_meta, &raw_args, &parsed_args, paths_opt, handle)
+            })
+            .await?;
+            return Ok(match outcome {
+                PluginExecOutcome::Ok => 0,
+                PluginExecOutcome::ExitCode(code) => code,
+            });
         }
         _ => {}
     }
 
+    run_workspace_command(command).await?;
+    Ok(0)
+}
+
+async fn run_workspace_command(command: Command) -> Result<()> {
     let paths = run_blocking(AppPaths::resolve).await?;
     match command {
         Command::Version
         | Command::Init { .. }
         | Command::Daemon(_)
         | Command::Search(_)
-        | Command::Theme(_) => {
+        | Command::Theme(_)
+        | Command::Plugin(_)
+        | Command::PluginCommand { .. } => {
             unreachable!()
         }
         Command::Tui => {
@@ -626,13 +714,51 @@ fn execute_theme_action_with_paths<W: Write, E: Write>(
     Ok(())
 }
 
+fn execute_plugin_action<W: Write>(
+    action: PluginAction,
+    paths_opt: Option<&AppPaths>,
+    registry: &PluginRegistry,
+    out: &mut W,
+) -> Result<()> {
+    match action {
+        PluginAction::List { all } => plugin::manager::list_plugins(registry, all, out),
+        PluginAction::Install {
+            path,
+            global,
+            force,
+        } => {
+            let (target_dir, _) = plugin::manager::resolve_plugin_scope_targets(paths_opt, global)?;
+            plugin::manager::install_plugin(&path, &target_dir, force, out)
+        }
+        PluginAction::Remove { name, global } => {
+            let (target_dir, state_path) =
+                plugin::manager::resolve_plugin_scope_targets(paths_opt, global)?;
+            plugin::manager::remove_plugin(&name, &target_dir, &state_path, out)
+        }
+        PluginAction::Enable { name, global } => {
+            let (_, state_path) = plugin::manager::resolve_plugin_scope_targets(paths_opt, global)?;
+            plugin::manager::set_plugin_enabled(&name, true, &state_path, registry, out)
+        }
+        PluginAction::Disable { name, global } => {
+            let (_, state_path) = plugin::manager::resolve_plugin_scope_targets(paths_opt, global)?;
+            plugin::manager::set_plugin_enabled(&name, false, &state_path, registry, out)
+        }
+        PluginAction::Info { name } => plugin::manager::show_plugin_info(&name, registry, out),
+        PluginAction::Path { global } => {
+            let (target_dir, _) = plugin::manager::resolve_plugin_scope_targets(paths_opt, global)?;
+            plugin::manager::print_plugins_path(&target_dir, out)
+        }
+    }
+}
+
 fn execute_workspace_update(paths: &AppPaths) -> Result<UpdateSummary> {
     let cfg = paths::load_workspace_config(paths)?;
-    Library::update_workspace(
+    Library::update_workspace_with_plugins_dir(
         &paths.library_path,
         &paths.working_dir,
         &cfg.config_dir,
         &cfg.playlists_dir,
+        Some(&paths.plugins_dir),
         cfg.download_dest.as_deref(),
     )
 }

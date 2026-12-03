@@ -974,6 +974,7 @@ mod tests {
             config_dir: paths.working_dir.join("config"),
             playlists_dir: paths.playlists_dir.clone(),
             music_dir: paths.music_dir.clone(),
+            plugins_dir: Some(paths.plugins_dir.clone()),
             download_dest: None,
             search_limit: None,
             search_provider: None,

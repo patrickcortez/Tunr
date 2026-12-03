@@ -41,6 +41,9 @@ pub enum TunrError {
 
     #[error("async task error: {0}")]
     Async(String),
+
+    #[error("plugin error: {0}")]
+    Plugin(String),
 }
 
 pub type Result<T> = std::result::Result<T, TunrError>;

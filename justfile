@@ -24,6 +24,11 @@ check:
 test *args:
     {{cargo}} test --locked {{args}}
 
+# Build reference plugin cdylib and run plugin integration tests
+test-plugins:
+    {{cargo}} build -p hello-plugin --locked
+    {{cargo}} test --locked --test plugin_integration
+
 # Run ignored live audio backend tests
 test-live *args:
     {{cargo}} test --locked '--' --ignored {{args}}

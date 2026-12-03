@@ -16,6 +16,10 @@ check:
 test:
 	RUSTFLAGS="-D warnings" $(CARGO) test --locked
 
+test-plugins:
+	RUSTFLAGS="-D warnings" $(CARGO) build -p hello-plugin --locked
+	RUSTFLAGS="-D warnings" $(CARGO) test --locked --test plugin_integration
+
 test-live:
 	RUSTFLAGS="-D warnings" $(CARGO) test --locked -- --ignored
 

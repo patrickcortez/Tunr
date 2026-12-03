@@ -1,0 +1,14 @@
+[package]
+name = "hello-plugin"
+version = "0.1.0"
+edition = "2024"
+description = "Reference Tunr native CLI command plugin written in Rust"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tunr-plugin-sdk = { path = "../../crates/tunr-plugin-sdk" }

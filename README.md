@@ -121,6 +121,7 @@ tunr search "lofi"    # Search YouTube interactively
 | `tunr delete [-s \| -p] <target>` | Remove a song or playlist from the library index (`-p MyList[<index>]` removes only that track from `MyList`; leaves files on disk untouched) |
 | `tunr status` | Show current daemon playback status |
 | `tunr theme <list\|set <name>\|current\|path>` | List, switch, inspect, or locate TUI color themes (`themes.json`) |
+| `tunr plugin <list\|install\|remove\|enable\|disable\|info\|path>` | Manage native shared-library command plugins (`.dll` / `.so` / `.dylib`) |
 | `tunr daemon stop` | Gracefully stop the background playback daemon |
 | `tunr version` | Print version information |
 
@@ -412,6 +413,39 @@ Edit `themes.json` directly to customize colors or add new entries under `"theme
   }
 }
 ```
+
+## Plugins
+
+Tunr supports native shared-library command plugins (`.dll` on Windows, `.so` on Linux/Android, `.dylib` on macOS) over a versioned C ABI (`ABI v1`), registering first-class top-level CLI subcommands (`tunr <cmd>`) that appear in `tunr --help`.
+
+> **Security Notice:** Native plugins execute compiled code in-process with your user permissions. Only install shared libraries from trusted sources. Set `TUNR_NO_PLUGINS=1` to temporarily bypass plugin loading; the background playback daemon (`__daemon`) never loads CLI plugins.
+
+### Discovery & Precedence
+
+Plugins are auto-discovered in the following precedence order (highest first; built-in commands always win name collisions):
+
+1. Directories listed in `TUNR_PLUGIN_PATH` (OS path-list separated)
+2. Workspace plugins directory: `<working-dir>/plugins/`
+3. Global plugins directory: `<config_root>/tunr/plugins/` (`$XDG_CONFIG_HOME/tunr/plugins`, `~/.config/tunr/plugins`, `~/Library/Application Support/tunr/plugins`, or `%APPDATA%\tunr\plugins`)
+
+### Managing Plugins
+
+```bash
+tunr plugin list                       # List discovered plugins and active commands
+tunr plugin list --all                 # Include shadowed plugins and full diagnostics
+tunr plugin install ./libmy_plugin.so  # Validate ABI & install into workspace plugins/
+tunr plugin install --global ./my.dll  # Install into global plugins directory
+tunr plugin info my-plugin             # Inspect metadata, ABI version, commands, warnings
+tunr plugin disable my-plugin          # Disable without deleting the shared library
+tunr plugin enable my-plugin           # Re-enable a disabled plugin
+tunr plugin remove my-plugin           # Remove installed shared library
+tunr plugin path                       # Print active workspace (or --global) plugins dir
+```
+
+### Authoring Plugins
+
+- **Rust (`tunr-plugin-sdk`)**: Depend on `crates/tunr-plugin-sdk` in a `crate-type = ["cdylib"]` crate and use `tunr_plugin_sdk::export_plugin!`. See [`examples/hello-plugin`](examples/hello-plugin/src/lib.rs) for a complete working example using arguments, `ctx.library()`, `ctx.playback()`, and `ctx.config()`.
+- **C / C++ / Zig (`tunr_plugin.h`)**: Include [`crates/tunr-plugin-sdk/include/tunr_plugin.h`](crates/tunr-plugin-sdk/include/tunr_plugin.h), export `tunr_plugin_entry`, and invoke Host API operations via `tunr_host_call`. See [`examples/c-plugin`](examples/c-plugin/README.md).
 
 ## `tunr search`
 

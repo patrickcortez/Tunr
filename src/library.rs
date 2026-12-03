@@ -257,11 +257,34 @@ impl Library {
         playlists_dir: &Path,
         download_dest: Option<&Path>,
     ) -> Result<UpdateSummary> {
+        let default_plugins_dir = working_dir.join("plugins");
+        Self::update_workspace_with_plugins_dir(
+            library_path,
+            working_dir,
+            config_dir,
+            playlists_dir,
+            Some(&default_plugins_dir),
+            download_dest,
+        )
+    }
+
+    /// Reconcile the workspace against `library_path`, also skipping an explicit `plugins_dir`.
+    pub fn update_workspace_with_plugins_dir(
+        library_path: &Path,
+        working_dir: &Path,
+        config_dir: &Path,
+        playlists_dir: &Path,
+        plugins_dir: Option<&Path>,
+        download_dest: Option<&Path>,
+    ) -> Result<UpdateSummary> {
         let working_dir = canonicalize_clean(working_dir)?;
         let config_dir =
             canonicalize_clean(config_dir).unwrap_or_else(|_| config_dir.to_path_buf());
         let playlists_dir =
             canonicalize_clean(playlists_dir).unwrap_or_else(|_| playlists_dir.to_path_buf());
+        let plugins_dir = plugins_dir
+            .map(|p| canonicalize_clean(p).unwrap_or_else(|_| p.to_path_buf()))
+            .unwrap_or_else(|| working_dir.join("plugins"));
 
         let mut scan_roots = vec![working_dir];
         let mut skipped_files = Vec::new();
@@ -297,7 +320,7 @@ impl Library {
         let snapshot_paths: HashSet<PathBuf> =
             snapshot.songs.iter().map(|s| s.path.clone()).collect();
 
-        let skip_dirs = [config_dir, playlists_dir];
+        let skip_dirs = [config_dir, playlists_dir, plugins_dir];
         let mut discovered_paths = Vec::new();
         let mut discovered_set = HashSet::new();
 

@@ -625,6 +625,24 @@ fn default_music_dir_with(
     None
 }
 
+/// Platform-native dynamic library filename extension without leading dot (`"so"`, `"dll"`, `"dylib"`).
+pub fn shared_library_extension() -> &'static str {
+    std::env::consts::DLL_EXTENSION
+}
+
+/// Return `true` when `path` has the current platform's shared-library extension.
+pub fn is_shared_library_path(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    let expected = shared_library_extension();
+    if cfg!(any(target_os = "windows", target_os = "macos")) {
+        ext.eq_ignore_ascii_case(expected)
+    } else {
+        ext == expected
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

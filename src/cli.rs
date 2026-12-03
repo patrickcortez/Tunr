@@ -10,6 +10,7 @@ use crate::error::{Result, TunrError};
 use crate::ipc::{PlayMode, TargetKind};
 use crate::link::{DownloadTarget, is_link_file_arg};
 use crate::paths::{self, AppPaths, IpcEndpoint};
+use crate::plugin::{ParsedPluginArg, PluginArgKind, PluginArgMeta, PluginCommandMeta};
 use crate::search::{SearchOptions, SearchProvider};
 
 /// Sub-target filter for `tunr list`.
@@ -344,6 +345,12 @@ pub enum RawCommand {
         action: ThemeAction,
     },
 
+    /// Manage native shared-library command plugins (.dll / .so / .dylib)
+    Plugin {
+        #[command(subcommand)]
+        action: PluginAction,
+    },
+
     /// Manage the background playback daemon
     #[command(name = "daemon")]
     DaemonControl {
@@ -370,6 +377,63 @@ pub enum ThemeAction {
     Current,
     /// Print the active themes.json file path
     Path,
+}
+
+/// Subcommands for `tunr plugin`.
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum PluginAction {
+    /// List discovered plugins and their commands
+    List {
+        /// Include shadowed plugins and full diagnostics
+        #[arg(long)]
+        all: bool,
+    },
+    /// Validate and install a plugin shared library (.dll / .so / .dylib)
+    Install {
+        /// Path to the compiled shared library file
+        path: PathBuf,
+        /// Install into the global plugins directory instead of the active workspace
+        #[arg(long)]
+        global: bool,
+        /// Overwrite an existing plugin library file
+        #[arg(short = 'f', long)]
+        force: bool,
+    },
+    /// Remove an installed plugin by name
+    Remove {
+        /// Name of the plugin to remove
+        name: String,
+        /// Remove from the global plugins directory instead of the active workspace
+        #[arg(long)]
+        global: bool,
+    },
+    /// Enable a disabled plugin
+    Enable {
+        /// Name of the plugin to enable
+        name: String,
+        /// Update global plugin state instead of workspace state
+        #[arg(long)]
+        global: bool,
+    },
+    /// Disable a plugin without removing its shared library
+    Disable {
+        /// Name of the plugin to disable
+        name: String,
+        /// Update global plugin state instead of workspace state
+        #[arg(long)]
+        global: bool,
+    },
+    /// Show detailed metadata, commands, and diagnostics for a plugin
+    Info {
+        /// Name of the plugin to inspect
+        name: String,
+    },
+    /// Print the active plugins directory path
+    Path {
+        /// Print the global plugins directory path
+        #[arg(long)]
+        global: bool,
+    },
 }
 
 /// Subcommands for `tunr daemon`.
@@ -436,6 +500,14 @@ pub enum Command {
     Download(DownloadOptions),
     Search(SearchOptions),
     Theme(ThemeAction),
+    Plugin(PluginAction),
+    PluginCommand {
+        plugin_name: String,
+        command_name: String,
+        raw_args: Vec<String>,
+        parsed_args: Vec<ParsedPluginArg>,
+        requires_workspace: bool,
+    },
     DaemonStop,
     Daemon(DaemonOverrides),
 }
@@ -1120,6 +1192,42 @@ fn validate_cli(cli: Cli) -> Result<Command> {
             }
             other => Ok(Command::Theme(other)),
         },
+        RawCommand::Plugin { action } => match action {
+            PluginAction::Install {
+                path,
+                global,
+                force,
+            } => {
+                if path.as_os_str().is_empty()
+                    || path.to_str().is_some_and(|s| s.trim().is_empty())
+                {
+                    return Err(TunrError::InvalidArg(
+                        "plugin path cannot be empty".to_string(),
+                    ));
+                }
+                Ok(Command::Plugin(PluginAction::Install {
+                    path,
+                    global,
+                    force,
+                }))
+            }
+            PluginAction::Remove { name, global } => Ok(Command::Plugin(PluginAction::Remove {
+                name: trim_non_empty(&name, "plugin name cannot be empty")?,
+                global,
+            })),
+            PluginAction::Enable { name, global } => Ok(Command::Plugin(PluginAction::Enable {
+                name: trim_non_empty(&name, "plugin name cannot be empty")?,
+                global,
+            })),
+            PluginAction::Disable { name, global } => Ok(Command::Plugin(PluginAction::Disable {
+                name: trim_non_empty(&name, "plugin name cannot be empty")?,
+                global,
+            })),
+            PluginAction::Info { name } => Ok(Command::Plugin(PluginAction::Info {
+                name: trim_non_empty(&name, "plugin name cannot be empty")?,
+            })),
+            other => Ok(Command::Plugin(other)),
+        },
         RawCommand::DaemonControl {
             action: DaemonAction::Stop,
         } => Ok(Command::DaemonStop),
@@ -1301,16 +1409,273 @@ fn validate_cli_with_matches(cli: Cli, matches: &ArgMatches) -> Result<Command> 
     validate_cli(cli)
 }
 
-/// Parse and validate CLI arguments from `std::env::args_os()`, exiting cleanly on `--help`/`--version`.
-pub fn parse_cli() -> Result<Command> {
-    let args = normalize_add_args(normalize_search_args(std::env::args_os()));
-    let matches = match Cli::command().try_get_matches_from(args) {
+/// Return all reserved built-in subcommand names and aliases (including `"help"` and `"__daemon"`).
+pub fn builtin_subcommand_names() -> HashSet<String> {
+    let mut names = HashSet::new();
+    names.insert("help".to_string());
+    let cmd = Cli::command();
+    for sub in cmd.get_subcommands() {
+        names.insert(sub.get_name().to_string());
+        for alias in sub.get_all_aliases() {
+            names.insert(alias.to_string());
+        }
+    }
+    names
+}
+
+/// Return `true` when the raw CLI argv warrants scanning plugin directories.
+///
+/// Built-in commands (including `__daemon`, `play`, `status`, `tui`, etc.) skip plugin loading
+/// entirely for fast startup and crash isolation.
+pub fn needs_plugin_discovery<I, T>(args: I) -> bool
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString>,
+{
+    let mut iter = args.into_iter();
+    let _exe = iter.next();
+    let Some(first) = iter.next() else {
+        return false;
+    };
+    let first_os: OsString = first.into();
+    let Some(token) = first_os.to_str() else {
+        return true;
+    };
+    if matches!(token, "__daemon" | "-V" | "--version") {
+        return false;
+    }
+    if matches!(token, "-h" | "--help" | "help" | "plugin") {
+        return true;
+    }
+    !builtin_subcommand_names().contains(token)
+}
+
+fn build_plugin_arg(arg_meta: &PluginArgMeta) -> clap::Arg {
+    let mut arg = clap::Arg::new(arg_meta.name.clone());
+    if let Some(help) = &arg_meta.help {
+        arg = arg.help(help.clone());
+    }
+    if let Some(value_name) = &arg_meta.value_name {
+        arg = arg.value_name(value_name.clone());
+    }
+    match arg_meta.kind {
+        PluginArgKind::Flag => {
+            if let Some(ch) = arg_meta.short {
+                arg = arg.short(ch);
+            }
+            if let Some(long) = &arg_meta.long {
+                arg = arg.long(long.clone());
+            } else if arg_meta.short.is_none() {
+                arg = arg.long(arg_meta.name.clone());
+            }
+            arg = if arg_meta.multiple {
+                arg.action(clap::ArgAction::Count)
+            } else {
+                arg.action(clap::ArgAction::SetTrue)
+            };
+        }
+        PluginArgKind::Option => {
+            if let Some(ch) = arg_meta.short {
+                arg = arg.short(ch);
+            }
+            if let Some(long) = &arg_meta.long {
+                arg = arg.long(long.clone());
+            } else if arg_meta.short.is_none() {
+                arg = arg.long(arg_meta.name.clone());
+            }
+            arg = if arg_meta.multiple {
+                arg.action(clap::ArgAction::Append)
+            } else {
+                arg.action(clap::ArgAction::Set)
+            };
+            if let Some(default_val) = &arg_meta.default_value {
+                arg = arg.default_value(default_val.clone());
+            }
+            if arg_meta.required {
+                arg = arg.required(true);
+            }
+        }
+        PluginArgKind::Positional => {
+            if arg_meta.required {
+                arg = arg.required(true);
+            }
+            if arg_meta.multiple {
+                arg = arg.num_args(if arg_meta.required { 1.. } else { 0.. });
+            }
+            if let Some(default_val) = &arg_meta.default_value {
+                arg = arg.default_value(default_val.clone());
+            }
+        }
+        PluginArgKind::Trailing => {
+            arg = arg
+                .num_args(0..)
+                .trailing_var_arg(true)
+                .allow_hyphen_values(true);
+        }
+    }
+    arg
+}
+
+/// Build the root `clap::Command` with active plugin commands dynamically attached.
+pub fn build_clap_command(plugins: &[PluginCommandMeta]) -> clap::Command {
+    let mut cmd = Cli::command();
+    let builtins = builtin_subcommand_names();
+
+    for meta in plugins {
+        if builtins.contains(&meta.name) {
+            continue;
+        }
+        let mut sub = clap::Command::new(meta.name.clone()).about(meta.about.clone());
+        if let Some(long_about) = &meta.long_about {
+            sub = sub.long_about(long_about.clone());
+        }
+        if let Some(usage) = &meta.usage {
+            sub = sub.override_usage(usage.clone());
+        }
+        if !meta.aliases.is_empty() {
+            sub = sub.visible_aliases(meta.aliases.clone());
+        }
+        if meta.custom_help {
+            sub = sub.disable_help_flag(true);
+        }
+
+        if meta.pass_through_args || meta.args.is_empty() {
+            sub = sub.arg(
+                clap::Arg::new("args")
+                    .num_args(0..)
+                    .trailing_var_arg(true)
+                    .allow_hyphen_values(true),
+            );
+        } else {
+            for arg_meta in &meta.args {
+                sub = sub.arg(build_plugin_arg(arg_meta));
+            }
+        }
+
+        cmd = cmd.subcommand(sub);
+    }
+
+    cmd
+}
+
+fn extract_matched_plugin_command(
+    matches: &ArgMatches,
+    plugins: &[PluginCommandMeta],
+    normalized: &[OsString],
+) -> Option<Command> {
+    let (sub_name, sub_matches) = matches.subcommand()?;
+    let meta = plugins.iter().find(|p| p.name == sub_name)?;
+
+    let raw_args: Vec<String> = normalized
+        .iter()
+        .skip(2)
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+
+    let mut parsed_args = Vec::new();
+    if meta.pass_through_args || meta.args.is_empty() {
+        let vals: Vec<String> = sub_matches
+            .get_many::<String>("args")
+            .map(|vs| vs.cloned().collect())
+            .unwrap_or_default();
+        let present = !vals.is_empty();
+        parsed_args.push(ParsedPluginArg {
+            name: "args".to_string(),
+            values: vals,
+            present,
+        });
+    } else {
+        for arg_meta in &meta.args {
+            match arg_meta.kind {
+                PluginArgKind::Flag => {
+                    if arg_meta.multiple {
+                        let count = sub_matches.get_count(&arg_meta.name);
+                        parsed_args.push(ParsedPluginArg {
+                            name: arg_meta.name.clone(),
+                            values: if count > 0 {
+                                vec![count.to_string()]
+                            } else {
+                                Vec::new()
+                            },
+                            present: count > 0,
+                        });
+                    } else {
+                        let val = sub_matches.get_flag(&arg_meta.name);
+                        parsed_args.push(ParsedPluginArg {
+                            name: arg_meta.name.clone(),
+                            values: if val {
+                                vec!["true".to_string()]
+                            } else {
+                                Vec::new()
+                            },
+                            present: val,
+                        });
+                    }
+                }
+                PluginArgKind::Option | PluginArgKind::Positional | PluginArgKind::Trailing => {
+                    let vals: Vec<String> = sub_matches
+                        .get_many::<String>(&arg_meta.name)
+                        .map(|vs| vs.cloned().collect())
+                        .unwrap_or_default();
+                    let present = !vals.is_empty();
+                    parsed_args.push(ParsedPluginArg {
+                        name: arg_meta.name.clone(),
+                        values: vals,
+                        present,
+                    });
+                }
+            }
+        }
+    }
+
+    Some(Command::PluginCommand {
+        plugin_name: meta.plugin_name.clone(),
+        command_name: meta.name.clone(),
+        raw_args,
+        parsed_args,
+        requires_workspace: meta.requires_workspace,
+    })
+}
+
+/// Parse and validate CLI arguments from `std::env::args_os()`, merging active `plugins` into `clap`.
+pub fn parse_cli_with_plugins(plugins: &[PluginCommandMeta]) -> Result<Command> {
+    let normalized = normalize_add_args(normalize_search_args(std::env::args_os()));
+    let matches = match build_clap_command(plugins).try_get_matches_from(&normalized) {
         Ok(m) => m,
         Err(err) => match err.kind() {
             ErrorKind::DisplayHelp | ErrorKind::DisplayVersion => err.exit(),
             _ => return Err(TunrError::InvalidArg(err.to_string())),
         },
     };
+    if let Some(plugin_cmd) = extract_matched_plugin_command(&matches, plugins, &normalized) {
+        return Ok(plugin_cmd);
+    }
+    let cli = Cli::from_arg_matches(&matches)
+        .map_err(|err| TunrError::InvalidArg(err.to_string()))?;
+    validate_cli_with_matches(cli, &matches)
+}
+
+/// Parse and validate CLI arguments from `std::env::args_os()`, exiting cleanly on `--help`/`--version`.
+pub fn parse_cli() -> Result<Command> {
+    parse_cli_with_plugins(&[])
+}
+
+/// Parse and validate CLI arguments from an arbitrary iterator with active `plugins` (for tests).
+pub fn parse_cli_from_with_plugins<I, T>(
+    args: I,
+    plugins: &[PluginCommandMeta],
+) -> Result<Command>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    let normalized = normalize_add_args(normalize_search_args(args));
+    let matches = build_clap_command(plugins)
+        .try_get_matches_from(&normalized)
+        .map_err(|err| TunrError::InvalidArg(err.to_string()))?;
+    if let Some(plugin_cmd) = extract_matched_plugin_command(&matches, plugins, &normalized) {
+        return Ok(plugin_cmd);
+    }
     let cli = Cli::from_arg_matches(&matches)
         .map_err(|err| TunrError::InvalidArg(err.to_string()))?;
     validate_cli_with_matches(cli, &matches)
@@ -1322,13 +1687,7 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
-    let normalized = normalize_add_args(normalize_search_args(args));
-    let matches = Cli::command()
-        .try_get_matches_from(normalized)
-        .map_err(|err| TunrError::InvalidArg(err.to_string()))?;
-    let cli = Cli::from_arg_matches(&matches)
-        .map_err(|err| TunrError::InvalidArg(err.to_string()))?;
-    validate_cli_with_matches(cli, &matches)
+    parse_cli_from_with_plugins(args, &[])
 }
 
 /// Render clap's `-V` / `--version` string.
@@ -3200,5 +3559,144 @@ mod tests {
                 "expected InvalidArg for {invalid:?}"
             );
         }
+    }
+
+    #[test]
+    fn plugin_management_subcommands_parse_and_validate() {
+        assert_eq!(
+            parse_cli_from(["tunr", "plugin", "list"]).unwrap(),
+            Command::Plugin(PluginAction::List { all: false })
+        );
+        assert_eq!(
+            parse_cli_from(["tunr", "plugin", "list", "--all"]).unwrap(),
+            Command::Plugin(PluginAction::List { all: true })
+        );
+        assert_eq!(
+            parse_cli_from(["tunr", "plugin", "install", "/tmp/libdemo.so", "--global", "-f"])
+                .unwrap(),
+            Command::Plugin(PluginAction::Install {
+                path: PathBuf::from("/tmp/libdemo.so"),
+                global: true,
+                force: true,
+            })
+        );
+        assert_eq!(
+            parse_cli_from(["tunr", "plugin", "remove", "demo"]).unwrap(),
+            Command::Plugin(PluginAction::Remove {
+                name: "demo".to_string(),
+                global: false,
+            })
+        );
+        assert_eq!(
+            parse_cli_from(["tunr", "plugin", "disable", "demo", "--global"]).unwrap(),
+            Command::Plugin(PluginAction::Disable {
+                name: "demo".to_string(),
+                global: true,
+            })
+        );
+        assert_eq!(
+            parse_cli_from(["tunr", "plugin", "enable", "demo"]).unwrap(),
+            Command::Plugin(PluginAction::Enable {
+                name: "demo".to_string(),
+                global: false,
+            })
+        );
+        assert_eq!(
+            parse_cli_from(["tunr", "plugin", "info", "demo"]).unwrap(),
+            Command::Plugin(PluginAction::Info {
+                name: "demo".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_cli_from(["tunr", "plugin", "path", "--global"]).unwrap(),
+            Command::Plugin(PluginAction::Path { global: true })
+        );
+    }
+
+    #[test]
+    fn needs_plugin_discovery_skips_builtins_and_daemon() {
+        assert!(!needs_plugin_discovery(["tunr"]));
+        assert!(!needs_plugin_discovery(["tunr", "play", "Song"]));
+        assert!(!needs_plugin_discovery(["tunr", "status"]));
+        assert!(!needs_plugin_discovery(["tunr", "__daemon"]));
+        assert!(!needs_plugin_discovery(["tunr", "--version"]));
+
+        assert!(needs_plugin_discovery(["tunr", "--help"]));
+        assert!(needs_plugin_discovery(["tunr", "help"]));
+        assert!(needs_plugin_discovery(["tunr", "plugin", "list"]));
+        assert!(needs_plugin_discovery(["tunr", "hello", "--name", "Ada"]));
+    }
+
+    #[test]
+    fn dynamic_plugin_subcommands_parse_args_and_appear_in_help() {
+        let plugin_cmd = PluginCommandMeta {
+            plugin_name: "demo".to_string(),
+            plugin_path: PathBuf::from("/plugins/libdemo.so"),
+            name: "greet".to_string(),
+            about: "Greet someone".to_string(),
+            long_about: None,
+            usage: None,
+            aliases: vec!["hi".to_string()],
+            args: vec![
+                PluginArgMeta {
+                    name: "name".to_string(),
+                    short: Some('n'),
+                    long: Some("name".to_string()),
+                    help: Some("Person to greet".to_string()),
+                    value_name: Some("NAME".to_string()),
+                    default_value: None,
+                    kind: PluginArgKind::Option,
+                    required: false,
+                    multiple: false,
+                },
+                PluginArgMeta {
+                    name: "shout".to_string(),
+                    short: Some('s'),
+                    long: Some("shout".to_string()),
+                    help: Some("Uppercase output".to_string()),
+                    value_name: None,
+                    default_value: None,
+                    kind: PluginArgKind::Flag,
+                    required: false,
+                    multiple: false,
+                },
+            ],
+            pass_through_args: false,
+            custom_help: false,
+            requires_workspace: false,
+        };
+
+        let help = build_clap_command(std::slice::from_ref(&plugin_cmd))
+            .render_help()
+            .to_string();
+        assert!(help.contains("greet"));
+        assert!(help.contains("Greet someone"));
+
+        let parsed = parse_cli_from_with_plugins(
+            ["tunr", "hi", "--name", "Ada", "-s"],
+            std::slice::from_ref(&plugin_cmd),
+        )
+        .unwrap();
+        assert_eq!(
+            parsed,
+            Command::PluginCommand {
+                plugin_name: "demo".to_string(),
+                command_name: "greet".to_string(),
+                raw_args: vec!["--name".to_string(), "Ada".to_string(), "-s".to_string()],
+                parsed_args: vec![
+                    ParsedPluginArg {
+                        name: "name".to_string(),
+                        values: vec!["Ada".to_string()],
+                        present: true,
+                    },
+                    ParsedPluginArg {
+                        name: "shout".to_string(),
+                        values: vec!["true".to_string()],
+                        present: true,
+                    },
+                ],
+                requires_workspace: false,
+            }
+        );
     }
 }

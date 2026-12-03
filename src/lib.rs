@@ -10,6 +10,7 @@ pub mod link;
 pub mod paths;
 pub mod platform;
 pub mod player;
+pub mod plugin;
 pub mod search;
 pub mod search_tui;
 pub mod theme;
