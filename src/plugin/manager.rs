@@ -33,6 +33,10 @@ pub fn list_plugins<W: Write>(
     show_all: bool,
     out: &mut W,
 ) -> Result<()> {
+    for warn in registry.warnings() {
+        writeln!(out, "warning: {warn}")?;
+    }
+
     let entries: Vec<_> = registry
         .plugins()
         .iter()
@@ -56,7 +60,7 @@ pub fn list_plugins<W: Write>(
             match &entry.status {
                 PluginStatus::Disabled => "(disabled)".to_string(),
                 PluginStatus::Shadowed { by } => format!("(shadowed by {})", by.display()),
-                PluginStatus::LoadError(err) => format!("(error: {err})"),
+                PluginStatus::LoadError(diag) => format!("(error: {})", diag.message),
                 PluginStatus::Enabled => "(no active commands)".to_string(),
             }
         } else {
@@ -72,6 +76,11 @@ pub fn list_plugins<W: Write>(
             entry.status.label(),
             cmds
         )?;
+        if let PluginStatus::LoadError(diag) = &entry.status
+            && let Some(hint) = &diag.hint
+        {
+            writeln!(out, "    hint: {hint}")?;
+        }
         for warn in &entry.warnings {
             writeln!(out, "    warning: {warn}")?;
         }
@@ -274,8 +283,11 @@ pub fn show_plugin_info<W: Write>(
         PluginStatus::Shadowed { by } => {
             writeln!(out, "Shadowed by: {}", by.display())?;
         }
-        PluginStatus::LoadError(err) => {
-            writeln!(out, "Error:  {err}")?;
+        PluginStatus::LoadError(diag) => {
+            writeln!(out, "Error:  {}", diag.message)?;
+            if let Some(hint) = &diag.hint {
+                writeln!(out, "Hint:   {hint}")?;
+            }
         }
         _ => {}
     }

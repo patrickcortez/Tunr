@@ -370,7 +370,9 @@ unsafe extern "C" fn host_set_error(host_ctx: *mut c_void, msg: *const u8, len: 
         } else {
             // SAFETY: Plugin guarantees `msg` is readable for `len` bytes during this call.
             let bytes = unsafe { std::slice::from_raw_parts(msg, len) };
-            String::from_utf8_lossy(bytes).into_owned()
+            String::from_utf8_lossy(bytes)
+                .trim_end_matches(['\r', '\n'])
+                .to_string()
         };
         if let Ok(mut guard) = state.last_error.lock() {
             *guard = Some(text);
@@ -458,11 +460,18 @@ unsafe extern "C" fn host_call(
             }
             code
         }
-        Err(_) => {
+        Err(panic_payload) => {
+            let msg = if let Some(s) = panic_payload.downcast_ref::<&str>() {
+                format!("internal host panic: {s}")
+            } else if let Some(s) = panic_payload.downcast_ref::<String>() {
+                format!("internal host panic: {s}")
+            } else {
+                "internal host panic".to_string()
+            };
             if !out_err_msg.is_null() {
                 // SAFETY: Valid out pointer.
                 unsafe {
-                    *out_err_msg = alloc_host_buffer(b"internal host panic".to_vec());
+                    *out_err_msg = alloc_host_buffer(msg.into_bytes());
                 }
             }
             TUNR_ERR_PANIC

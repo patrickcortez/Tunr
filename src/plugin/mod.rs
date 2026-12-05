@@ -14,7 +14,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use tunr_plugin_sdk::abi::{
-    TUNR_OK, TUNR_PLUGIN_ABI_VERSION, TunrCommandContext, TunrParsedArg,
+    TUNR_ERR_ALREADY_EXISTS, TUNR_ERR_AMBIGUOUS, TUNR_ERR_GENERIC, TUNR_ERR_INVALID_ARG,
+    TUNR_ERR_IO, TUNR_ERR_IPC, TUNR_ERR_NOT_FOUND, TUNR_ERR_NOT_INITIALIZED, TUNR_ERR_PANIC,
+    TUNR_ERR_UNSUPPORTED_OP, TUNR_OK, TUNR_PLUGIN_ABI_VERSION, TunrCommandContext, TunrParsedArg,
 };
 
 use crate::error::{Result, TunrError};
@@ -90,13 +92,96 @@ pub struct PluginMeta {
     pub commands: Vec<PluginCommandMeta>,
 }
 
+/// Categorized failure kind for plugin discovery, validation, and execution diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PluginErrorKind {
+    MissingFile,
+    InvalidExtension,
+    LibraryLoadFailed,
+    MissingEntrySymbol,
+    AbiMismatch { found: u32, expected: u32 },
+    InvalidDescriptor,
+    InvalidIdentifier,
+    DuplicateDefinition,
+    InitFailed,
+    ExecutionFailed,
+    HostApiError,
+}
+
+/// Structured plugin diagnostic carrying a categorized kind, concise message, and optional hint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginDiagnostic {
+    pub kind: PluginErrorKind,
+    pub message: String,
+    pub hint: Option<String>,
+}
+
+impl PluginDiagnostic {
+    pub fn new(kind: PluginErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+            hint: None,
+        }
+    }
+
+    pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
+        self.hint = Some(hint.into());
+        self
+    }
+
+    pub fn into_tunr_error(self) -> TunrError {
+        TunrError::Plugin(self.to_string())
+    }
+}
+
+impl fmt::Display for PluginDiagnostic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.message)?;
+        if let Some(hint) = &self.hint {
+            write!(f, " (hint: {hint})")?;
+        }
+        Ok(())
+    }
+}
+
+/// Human-readable label for a `TUNR_ERR_*` C ABI status code.
+pub fn abi_status_label(code: i32) -> &'static str {
+    match code {
+        TUNR_OK => "TUNR_OK",
+        TUNR_ERR_GENERIC => "TUNR_ERR_GENERIC",
+        TUNR_ERR_INVALID_ARG => "TUNR_ERR_INVALID_ARG",
+        TUNR_ERR_NOT_FOUND => "TUNR_ERR_NOT_FOUND",
+        TUNR_ERR_NOT_INITIALIZED => "TUNR_ERR_NOT_INITIALIZED",
+        TUNR_ERR_IPC => "TUNR_ERR_IPC",
+        TUNR_ERR_IO => "TUNR_ERR_IO",
+        TUNR_ERR_UNSUPPORTED_OP => "TUNR_ERR_UNSUPPORTED_OP",
+        TUNR_ERR_PANIC => "TUNR_ERR_PANIC",
+        TUNR_ERR_ALREADY_EXISTS => "TUNR_ERR_ALREADY_EXISTS",
+        TUNR_ERR_AMBIGUOUS => "TUNR_ERR_AMBIGUOUS",
+        _ if code < 0 => "TUNR_ERR_UNKNOWN",
+        _ => "EXIT_CODE",
+    }
+}
+
+/// Clamp/normalize a plugin return code into a safe OS process exit code (`0` or `1..=125`).
+pub fn normalize_plugin_exit_code(code: i32) -> i32 {
+    if code == 0 {
+        0
+    } else if (1..=125).contains(&code) {
+        code
+    } else {
+        1
+    }
+}
+
 /// Effective status of a discovered plugin binary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PluginStatus {
     Enabled,
     Disabled,
     Shadowed { by: PathBuf },
-    LoadError(String),
+    LoadError(PluginDiagnostic),
 }
 
 impl PluginStatus {
@@ -225,7 +310,7 @@ pub fn execute_plugin_command(
     let host_api = host_state.build_api();
 
     let mut loaded = loader::LoadedPluginLibrary::open(&cmd.plugin_path)?;
-    loaded.run_init(&host_api)?;
+    loaded.run_init(&host_api, &host_state, &cmd.plugin_name)?;
 
     let execute_fn = loaded.resolve_command_fn(&cmd.name)?;
 
@@ -318,8 +403,23 @@ pub fn execute_plugin_command(
     if let Some(msg) = host_state.take_error()
         && !msg.trim().is_empty()
     {
-        return Err(TunrError::Plugin(msg));
+        return Err(TunrError::Plugin(format!(
+            "[plugin:{}] {}",
+            cmd.plugin_name,
+            msg.trim()
+        )));
     }
 
-    Ok(PluginExecOutcome::ExitCode(status))
+    if status < 0 {
+        return Err(TunrError::Plugin(format!(
+            "[plugin:{}] command '{}' failed ({}, code {status})",
+            cmd.plugin_name,
+            cmd.name,
+            abi_status_label(status)
+        )));
+    }
+
+    Ok(PluginExecOutcome::ExitCode(normalize_plugin_exit_code(
+        status,
+    )))
 }

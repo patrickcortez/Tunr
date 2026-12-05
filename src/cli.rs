@@ -10,7 +10,12 @@ use crate::error::{Result, TunrError};
 use crate::ipc::{PlayMode, TargetKind};
 use crate::link::{DownloadTarget, is_link_file_arg};
 use crate::paths::{self, AppPaths, IpcEndpoint};
+use crate::plugin::registry::PluginRegistry;
 use crate::plugin::{ParsedPluginArg, PluginArgKind, PluginArgMeta, PluginCommandMeta};
+use crate::preview::{
+    ColorMode, DEFAULT_PREVIEW_FPS, MAX_PREVIEW_FPS, MIN_PREVIEW_FPS, PreviewOptions,
+    PreviewResolution, VideoMode,
+};
 use crate::search::{SearchOptions, SearchProvider};
 
 /// Sub-target filter for `tunr list`.
@@ -280,12 +285,12 @@ pub enum RawCommand {
         /// Disable interactive TUI loading screen and print line progress
         #[arg(long = "no-tui")]
         no_tui: bool,
-        /// One or more media URLs or .link files to download
+        /// One or more media URLs or .link files to download (omit to download the workspace download list from `tunr search -l`)
         #[arg(value_name = "URL|LINK_FILE")]
         urls: Vec<String>,
     },
 
-    /// Search YouTube or SoundCloud (2 supported providers) via yt-dlp and browse, copy, or download results
+    /// Search YouTube or SoundCloud (2 supported providers) via yt-dlp and browse, copy, queue, or download results
     Search {
         /// Maximum number of search results (1..=100)
         #[arg(short = 'n', long = "limit", value_name = "N")]
@@ -294,8 +299,11 @@ pub enum RawCommand {
         #[arg(long = "set-limit", value_name = "N")]
         set_limit: Option<usize>,
         /// Download selected result instead of copying URL (top result in --no-tui mode)
-        #[arg(short = 'd', long = "download")]
+        #[arg(short = 'd', long = "download", conflicts_with = "list")]
         download: bool,
+        /// Add selected result to the workspace download list (.link) instead of copying URL (top result in --no-tui mode)
+        #[arg(short = 'l', long = "list", conflicts_with = "download")]
+        list: bool,
         /// Destination directory when downloading with -d / --download
         #[arg(long = "dest", value_name = "DIR")]
         dest: Option<PathBuf>,
@@ -337,6 +345,37 @@ pub enum RawCommand {
         /// Search query terms (optional in interactive TUI mode or when setting defaults)
         #[arg(value_name = "QUERY")]
         query: Vec<String>,
+    },
+
+    /// Stream and preview a media URL or local file in an interactive TUI with colored ASCII video
+    Preview {
+        /// Media URL (YouTube, SoundCloud, etc.) or local audio/video file path
+        #[arg(value_name = "URL|PATH")]
+        target: String,
+        /// Disable video rendering and show the live audio visualizer instead
+        #[arg(long = "no-video", visible_alias = "audio-only")]
+        no_video: bool,
+        /// Video rendering mode (ascii-color, halfblock, ascii)
+        #[arg(long = "video-mode", value_enum, ignore_case = true)]
+        video_mode: Option<VideoMode>,
+        /// Terminal color depth for video rendering (truecolor, ansi256, ansi16)
+        #[arg(long = "color-mode", value_enum, ignore_case = true, default_value_t = ColorMode::Truecolor)]
+        color_mode: ColorMode,
+        /// Preferred maximum video stream resolution (360, 480, 720)
+        #[arg(short = 'r', long = "resolution", value_enum, ignore_case = true, default_value_t = PreviewResolution::P360)]
+        resolution: PreviewResolution,
+        /// Target video framerate (1..=60, default 30)
+        #[arg(long = "fps", value_name = "FPS", default_value_t = DEFAULT_PREVIEW_FPS)]
+        fps: u8,
+        /// Start playback at <SECONDS>
+        #[arg(
+            long = "start",
+            value_name = "SECONDS",
+            allow_negative_numbers = true,
+            value_parser = parse_non_negative_secs,
+            default_value_t = 0.0
+        )]
+        start: f64,
     },
 
     /// Manage TUI color themes
@@ -499,6 +538,7 @@ pub enum Command {
     Update,
     Download(DownloadOptions),
     Search(SearchOptions),
+    Preview(PreviewOptions),
     Theme(ThemeAction),
     Plugin(PluginAction),
     PluginCommand {
@@ -1118,12 +1158,6 @@ fn validate_cli(cli: Cli) -> Result<Command> {
                 }
                 (Vec::new(), out_targets)
             };
-            if normalized_urls.is_empty() && targets.is_empty() && set_dest.is_none() {
-                return Err(TunrError::InvalidArg(
-                    "missing URL or .link file (pass <URL|LINK_FILE...> or --set-dest <DIR>)"
-                        .to_string(),
-                ));
-            }
             Ok(Command::Download(DownloadOptions {
                 urls: normalized_urls,
                 targets,
@@ -1142,6 +1176,7 @@ fn validate_cli(cli: Cli) -> Result<Command> {
             limit,
             set_limit,
             download,
+            list,
             dest,
             provider,
             provider_default,
@@ -1166,7 +1201,7 @@ fn validate_cli(cli: Cli) -> Result<Command> {
             let joined_query = query.join(" ").trim().to_string();
             let setting_default =
                 set_limit.is_some() || provider_default.is_some() || format_default.is_some();
-            if joined_query.is_empty() && no_tui && (!setting_default || download) {
+            if joined_query.is_empty() && no_tui && (!setting_default || download || list) {
                 return Err(TunrError::InvalidArg(
                     "missing search query (pass <QUERY...> or omit --no-tui for interactive prompt)"
                         .to_string(),
@@ -1178,11 +1213,44 @@ fn validate_cli(cli: Cli) -> Result<Command> {
                 set_limit,
                 no_tui,
                 download,
+                list,
                 dest,
                 provider,
                 provider_default,
                 format,
                 format_default,
+            }))
+        }
+        RawCommand::Preview {
+            target,
+            no_video,
+            video_mode,
+            color_mode,
+            resolution,
+            fps,
+            start,
+        } => {
+            let trimmed = trim_non_empty(&target, "preview target URL or path cannot be empty")?;
+            if !(MIN_PREVIEW_FPS..=MAX_PREVIEW_FPS).contains(&fps) {
+                return Err(TunrError::InvalidArg(format!(
+                    "--fps must be between {MIN_PREVIEW_FPS} and {MAX_PREVIEW_FPS}, got {fps}"
+                )));
+            }
+            let effective_mode = video_mode.unwrap_or_else(|| {
+                if std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()) {
+                    VideoMode::Ascii
+                } else {
+                    VideoMode::AsciiColor
+                }
+            });
+            Ok(Command::Preview(PreviewOptions {
+                target: trimmed,
+                video_enabled: !no_video,
+                video_mode: effective_mode,
+                color_mode,
+                resolution,
+                fps,
+                start_secs: start,
             }))
         }
         RawCommand::Theme { action } => match action {
@@ -1637,6 +1705,52 @@ fn extract_matched_plugin_command(
     })
 }
 
+fn map_clap_error_with_registry(
+    err: clap::Error,
+    normalized: &[OsString],
+    registry: Option<&PluginRegistry>,
+) -> TunrError {
+    if err.kind() == ErrorKind::InvalidSubcommand
+        && let Some(reg) = registry
+    {
+        if let Some(token) = normalized.get(1).and_then(|s| s.to_str())
+            && let Some(owner) = reg.find_disabled_command_owner(token)
+        {
+            return TunrError::Plugin(format!(
+                "command '{token}' is provided by disabled plugin '{owner}'; run `tunr plugin enable {owner}` to enable it"
+            ));
+        }
+        let broken = reg.load_error_count();
+        if broken > 0 {
+            return TunrError::InvalidArg(format!(
+                "{}\nnote: {broken} plugin(s) failed to load; run `tunr plugin list` for details",
+                err.to_string().trim_end()
+            ));
+        }
+    }
+    TunrError::InvalidArg(err.to_string())
+}
+
+/// Parse and validate CLI arguments from `std::env::args_os()`, merging active plugins from
+/// `registry` and enriching unknown-subcommand errors with disabled/broken plugin diagnostics.
+pub fn parse_cli_with_registry(registry: &PluginRegistry) -> Result<Command> {
+    let plugins = registry.active_commands();
+    let normalized = normalize_add_args(normalize_search_args(std::env::args_os()));
+    let matches = match build_clap_command(plugins).try_get_matches_from(&normalized) {
+        Ok(m) => m,
+        Err(err) => match err.kind() {
+            ErrorKind::DisplayHelp | ErrorKind::DisplayVersion => err.exit(),
+            _ => return Err(map_clap_error_with_registry(err, &normalized, Some(registry))),
+        },
+    };
+    if let Some(plugin_cmd) = extract_matched_plugin_command(&matches, plugins, &normalized) {
+        return Ok(plugin_cmd);
+    }
+    let cli = Cli::from_arg_matches(&matches)
+        .map_err(|err| TunrError::InvalidArg(err.to_string()))?;
+    validate_cli_with_matches(cli, &matches)
+}
+
 /// Parse and validate CLI arguments from `std::env::args_os()`, merging active `plugins` into `clap`.
 pub fn parse_cli_with_plugins(plugins: &[PluginCommandMeta]) -> Result<Command> {
     let normalized = normalize_add_args(normalize_search_args(std::env::args_os()));
@@ -1658,6 +1772,25 @@ pub fn parse_cli_with_plugins(plugins: &[PluginCommandMeta]) -> Result<Command> 
 /// Parse and validate CLI arguments from `std::env::args_os()`, exiting cleanly on `--help`/`--version`.
 pub fn parse_cli() -> Result<Command> {
     parse_cli_with_plugins(&[])
+}
+
+/// Parse and validate CLI arguments from an arbitrary iterator with a [`PluginRegistry`] (for tests).
+pub fn parse_cli_from_with_registry<I, T>(args: I, registry: &PluginRegistry) -> Result<Command>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    let plugins = registry.active_commands();
+    let normalized = normalize_add_args(normalize_search_args(args));
+    let matches = build_clap_command(plugins)
+        .try_get_matches_from(&normalized)
+        .map_err(|err| map_clap_error_with_registry(err, &normalized, Some(registry)))?;
+    if let Some(plugin_cmd) = extract_matched_plugin_command(&matches, plugins, &normalized) {
+        return Ok(plugin_cmd);
+    }
+    let cli = Cli::from_arg_matches(&matches)
+        .map_err(|err| TunrError::InvalidArg(err.to_string()))?;
+    validate_cli_with_matches(cli, &matches)
 }
 
 /// Parse and validate CLI arguments from an arbitrary iterator with active `plugins` (for tests).
@@ -2998,11 +3131,12 @@ mod tests {
             })
         );
 
-        // Missing URL without --set-dest fails.
-        assert!(matches!(
-            parse_cli_from(["tunr", "download"]),
-            Err(TunrError::InvalidArg(_))
-        ));
+        // Zero-arg `tunr download` without --set-dest targets the workspace download list.
+        let dl_list = parse_cli_from(["tunr", "download"]).unwrap();
+        match dl_list {
+            Command::Download(opts) => assert!(opts.uses_download_list()),
+            other => panic!("expected Command::Download, got {other:?}"),
+        }
 
         // --jobs 0 fails.
         assert!(matches!(
@@ -3197,6 +3331,7 @@ mod tests {
                 set_limit: None,
                 no_tui: false,
                 download: false,
+                list: false,
                 dest: None,
                 provider: None,
                 provider_default: None,
@@ -3213,6 +3348,7 @@ mod tests {
                 set_limit: None,
                 no_tui: false,
                 download: false,
+                list: false,
                 dest: None,
                 provider: None,
                 provider_default: None,
@@ -3229,6 +3365,7 @@ mod tests {
                 set_limit: None,
                 no_tui: false,
                 download: false,
+                list: false,
                 dest: None,
                 provider: None,
                 provider_default: None,
@@ -3255,6 +3392,7 @@ mod tests {
                 set_limit: Some(20),
                 no_tui: true,
                 download: false,
+                list: false,
                 dest: None,
                 provider: None,
                 provider_default: None,
@@ -3271,6 +3409,7 @@ mod tests {
                 set_limit: Some(30),
                 no_tui: false,
                 download: false,
+                list: false,
                 dest: None,
                 provider: None,
                 provider_default: None,
@@ -3287,6 +3426,7 @@ mod tests {
                 set_limit: Some(30),
                 no_tui: true,
                 download: false,
+                list: false,
                 dest: None,
                 provider: None,
                 provider_default: None,
@@ -3317,6 +3457,7 @@ mod tests {
                 set_limit: None,
                 no_tui: false,
                 download: true,
+                list: false,
                 dest: Some(PathBuf::from("/tmp/dl")),
                 provider: Some(SearchProvider::SoundCloud),
                 provider_default: None,
@@ -3344,6 +3485,7 @@ mod tests {
                 set_limit: None,
                 no_tui: true,
                 download: true,
+                list: false,
                 dest: None,
                 provider: Some(SearchProvider::YouTube),
                 provider_default: None,
@@ -3351,6 +3493,48 @@ mod tests {
                 format_default: None,
             })
         );
+
+        // -l / --list parses cleanly and conflicts with -d / --download.
+        assert_eq!(
+            parse_cli_from(["tunr", "search", "-l", "jazz", "piano"]).unwrap(),
+            Command::Search(SearchOptions {
+                query: "jazz piano".to_string(),
+                limit: None,
+                set_limit: None,
+                no_tui: false,
+                download: false,
+                list: true,
+                dest: None,
+                provider: None,
+                provider_default: None,
+                format: None,
+                format_default: None,
+            })
+        );
+        assert_eq!(
+            parse_cli_from(["tunr", "search", "--list", "--no-tui", "ambient"]).unwrap(),
+            Command::Search(SearchOptions {
+                query: "ambient".to_string(),
+                limit: None,
+                set_limit: None,
+                no_tui: true,
+                download: false,
+                list: true,
+                dest: None,
+                provider: None,
+                provider_default: None,
+                format: None,
+                format_default: None,
+            })
+        );
+        assert!(matches!(
+            parse_cli_from(["tunr", "search", "-d", "-l", "ambient"]),
+            Err(TunrError::InvalidArg(_))
+        ));
+        assert!(matches!(
+            parse_cli_from(["tunr", "search", "-l", "--no-tui"]),
+            Err(TunrError::InvalidArg(_))
+        ));
 
         // Default-setting flags: -pd, --pd, --provider-default, -fd, --fd, -format-default, --format-default.
         assert_eq!(
@@ -3361,6 +3545,7 @@ mod tests {
                 set_limit: None,
                 no_tui: false,
                 download: false,
+                list: false,
                 dest: None,
                 provider: None,
                 provider_default: Some(SearchProvider::SoundCloud),
@@ -3376,6 +3561,7 @@ mod tests {
                 set_limit: None,
                 no_tui: false,
                 download: false,
+                list: false,
                 dest: None,
                 provider: None,
                 provider_default: Some(SearchProvider::YouTube),
@@ -3391,6 +3577,7 @@ mod tests {
                 set_limit: None,
                 no_tui: true,
                 download: false,
+                list: false,
                 dest: None,
                 provider: None,
                 provider_default: None,
@@ -3413,6 +3600,7 @@ mod tests {
                 set_limit: None,
                 no_tui: false,
                 download: false,
+                list: false,
                 dest: None,
                 provider: None,
                 provider_default: Some(SearchProvider::SoundCloud),
@@ -3430,6 +3618,7 @@ mod tests {
                 set_limit: None,
                 no_tui: true,
                 download: false,
+                list: false,
                 dest: None,
                 provider: None,
                 provider_default: None,
@@ -3698,5 +3887,74 @@ mod tests {
                 requires_workspace: false,
             }
         );
+    }
+
+    #[test]
+    fn preview_parses_options_and_validates_fps_and_target() {
+        let basic = parse_cli_from(["tunr", "preview", "https://youtu.be/dQw4w9WgXcQ"]).unwrap();
+        match basic {
+            Command::Preview(opts) => {
+                assert_eq!(opts.target, "https://youtu.be/dQw4w9WgXcQ");
+                assert!(opts.video_enabled);
+                assert_eq!(opts.color_mode, ColorMode::Truecolor);
+                assert_eq!(opts.resolution, PreviewResolution::P360);
+                assert_eq!(opts.fps, 30);
+                assert_eq!(opts.start_secs, 0.0);
+            }
+            other => panic!("expected Preview, got {other:?}"),
+        }
+
+        let custom = parse_cli_from([
+            "tunr",
+            "preview",
+            "--audio-only",
+            "--video-mode",
+            "halfblock",
+            "--color-mode",
+            "ansi256",
+            "-r",
+            "720",
+            "--fps",
+            "24",
+            "--start",
+            "42.5",
+            "local.mp4",
+        ])
+        .unwrap();
+        assert_eq!(
+            custom,
+            Command::Preview(PreviewOptions {
+                target: "local.mp4".to_string(),
+                video_enabled: false,
+                video_mode: VideoMode::Halfblock,
+                color_mode: ColorMode::Ansi256,
+                resolution: PreviewResolution::P720,
+                fps: 24,
+                start_secs: 42.5,
+            })
+        );
+
+        let res480 = parse_cli_from(["tunr", "preview", "--resolution", "480p", "https://youtu.be/x"]).unwrap();
+        match res480 {
+            Command::Preview(opts) => assert_eq!(opts.resolution, PreviewResolution::P480),
+            other => panic!("expected Preview, got {other:?}"),
+        }
+
+        for invalid in [
+            ["tunr", "preview", ""].as_slice(),
+            ["tunr", "preview", "   "].as_slice(),
+            ["tunr", "preview", "-r", "1080", "https://youtu.be/x"].as_slice(),
+            ["tunr", "preview", "--fps", "0", "https://youtu.be/x"].as_slice(),
+            ["tunr", "preview", "--fps", "61", "https://youtu.be/x"].as_slice(),
+            ["tunr", "preview", "--start", "-5", "https://youtu.be/x"].as_slice(),
+        ] {
+            assert!(
+                matches!(
+                    parse_cli_from(invalid.iter().copied()),
+                    Err(TunrError::InvalidArg(_))
+                ),
+                "expected InvalidArg for {invalid:?}"
+            );
+        }
     }
 }

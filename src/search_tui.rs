@@ -15,8 +15,10 @@ use tokio::time::MissedTickBehavior;
 use crate::download::{DownloadFormat, DownloadOptions, DownloadOutcome};
 use crate::download_tui::{self, DownloadTuiOutcome};
 use crate::error::{Result, TunrError};
+use crate::link::{self, AppendLinkOutcome};
 use crate::paths::AppPaths;
 use crate::platform::{ClipboardMethod, ShutdownSignals, copy_to_clipboard};
+use crate::preview::{self, PreviewOptions};
 use crate::search::{self, SearchProvider, SearchResult};
 use crate::theme::Theme;
 use crate::tui_common::{
@@ -33,6 +35,8 @@ pub struct SearchRunConfig {
     pub limit: usize,
     pub provider: SearchProvider,
     pub download_mode: bool,
+    pub list_mode: bool,
+    pub queued_count: usize,
     pub format: DownloadFormat,
     pub paths: Option<AppPaths>,
     pub dest: Option<PathBuf>,
@@ -52,7 +56,19 @@ enum SearchPhase {
 enum SearchAction {
     StartSearch(String),
     CopyUrl(String),
-    DownloadUrl { url: String, title: String },
+    DownloadUrl {
+        url: String,
+        title: String,
+    },
+    AddToList {
+        url: String,
+        title: String,
+        channel: Option<String>,
+    },
+    PreviewUrl {
+        url: String,
+        title: String,
+    },
     Quit,
 }
 
@@ -65,6 +81,8 @@ pub struct SearchAppState {
     limit: usize,
     provider: SearchProvider,
     download_mode: bool,
+    list_mode: bool,
+    queued_count: usize,
     format: DownloadFormat,
     editing_query: bool,
     phase: SearchPhase,
@@ -92,11 +110,19 @@ impl SearchAppState {
             cfg.format,
             use_ascii_glyphs(),
         )
+        .with_list_mode(cfg.list_mode, cfg.queued_count)
         .with_theme(cfg.theme.clone());
         if let Some(warn) = &cfg.theme_warning {
             state.status_toast = Some((warn.clone(), true));
         }
         state
+    }
+
+    /// Configure list mode and initial download-list entry count.
+    pub fn with_list_mode(mut self, list_mode: bool, queued_count: usize) -> Self {
+        self.list_mode = list_mode;
+        self.queued_count = queued_count;
+        self
     }
 
     /// Apply a [`Theme`] to the search TUI state.
@@ -149,6 +175,8 @@ impl SearchAppState {
             limit,
             provider,
             download_mode,
+            list_mode: false,
+            queued_count: 0,
             format,
             editing_query,
             phase,
@@ -291,8 +319,33 @@ impl SearchAppState {
                         url: item.url.clone(),
                         title: item.title.clone(),
                     }
+                } else if self.list_mode {
+                    SearchAction::AddToList {
+                        url: item.url.clone(),
+                        title: item.title.clone(),
+                        channel: item.channel.clone(),
+                    }
                 } else {
                     SearchAction::CopyUrl(item.url.clone())
+                }
+            }),
+            KeyCode::Char('d') if is_press => self.selected_result().map(|item| {
+                SearchAction::DownloadUrl {
+                    url: item.url.clone(),
+                    title: item.title.clone(),
+                }
+            }),
+            KeyCode::Char('l') if is_press => self.selected_result().map(|item| {
+                SearchAction::AddToList {
+                    url: item.url.clone(),
+                    title: item.title.clone(),
+                    channel: item.channel.clone(),
+                }
+            }),
+            KeyCode::Char('p') if is_press => self.selected_result().map(|item| {
+                SearchAction::PreviewUrl {
+                    url: item.url.clone(),
+                    title: item.title.clone(),
                 }
             }),
             KeyCode::Char('y') if is_press => self
@@ -433,16 +486,24 @@ impl SearchAppState {
         let sep = if ascii { " | " } else { " · " };
 
         let provider_label = self.provider.display_name();
-        let dl_badge = if self.download_mode {
+        let mode_badge = if self.download_mode {
             format!("{sep}DL:{}", self.format)
+        } else if self.list_mode {
+            if self.queued_count > 0 {
+                format!("{sep}LIST:{}", self.queued_count)
+            } else {
+                format!("{sep}LIST")
+            }
+        } else if self.queued_count > 0 {
+            format!("{sep}LIST:{}", self.queued_count)
         } else {
             String::new()
         };
         let prefix_label = if area.width < 72 {
-            format!(" Search (top {}){sep}{provider_label}{dl_badge}{sep}", self.limit)
+            format!(" Search (top {}){sep}{provider_label}{mode_badge}{sep}", self.limit)
         } else {
             format!(
-                " Tunr Search (top {}){sep}{provider_label}{dl_badge}{sep}",
+                " Tunr Search (top {}){sep}{provider_label}{mode_badge}{sep}",
                 self.limit
             )
         };
@@ -665,11 +726,13 @@ impl SearchAppState {
                 (false, false) => "↑/↓/j/k/PgUp/PgDn/g/G:Scroll",
             };
             let action = if self.download_mode {
-                format!("Enter:Download ({})  y:Copy", self.format)
-            } else if inner.width < 82 {
-                "Enter/y:Copy".to_string()
+                format!("Enter:Download ({})  p:Preview  l:List  y:Copy", self.format)
+            } else if self.list_mode {
+                "Enter:Add to list  p:Preview  d:Download  y:Copy".to_string()
+            } else if inner.width < 88 {
+                "Enter/y:Copy  p:Prev  d:DL  l:List".to_string()
             } else {
-                "Enter/y:Copy URL".to_string()
+                "Enter/y:Copy URL  p:Preview  d:Download  l:List".to_string()
             };
             let tail = if inner.width < 82 {
                 "/:Search  q:Quit"
@@ -1003,6 +1066,83 @@ pub async fn run_search_tui(initial_query: Option<String>, cfg: SearchRunConfig)
                                         }
                                     }
                                 }
+                                SearchAction::AddToList {
+                                    url,
+                                    title,
+                                    channel,
+                                } => {
+                                    let paths = match cfg.paths.clone() {
+                                        Some(p) => p,
+                                        None => match tokio::task::spawn_blocking(AppPaths::resolve).await {
+                                            Ok(Ok(p)) => p,
+                                            Ok(Err(err)) => {
+                                                state.status_toast = Some((format!("List failed: {err}"), true));
+                                                continue;
+                                            }
+                                            Err(err) => {
+                                                state.status_toast = Some((format!("List failed: {err}"), true));
+                                                continue;
+                                            }
+                                        },
+                                    };
+                                    let comment = format_list_comment(&title, channel.as_deref());
+                                    let list_path = paths.download_list_path.clone();
+                                    let res = tokio::task::spawn_blocking(move || {
+                                        link::append_url_to_link_file(&list_path, &url, Some(&comment))
+                                    })
+                                    .await;
+                                    match res {
+                                        Ok(Ok(AppendLinkOutcome::Added { total_count })) => {
+                                            state.queued_count = total_count;
+                                            state.status_toast = Some((
+                                                format!("Added to list ({total_count} queued): {title}"),
+                                                false,
+                                            ));
+                                        }
+                                        Ok(Ok(AppendLinkOutcome::AlreadyPresent { total_count })) => {
+                                            state.queued_count = total_count;
+                                            state.status_toast = Some((
+                                                format!("Already in list ({total_count} queued): {title}"),
+                                                false,
+                                            ));
+                                        }
+                                        Ok(Err(err)) => {
+                                            state.status_toast =
+                                                Some((format!("List failed: {err}"), true));
+                                        }
+                                        Err(err) => {
+                                            state.status_toast =
+                                                Some((format!("List task failed: {err}"), true));
+                                        }
+                                    }
+                                }
+                                SearchAction::PreviewUrl { url, title } => {
+                                    if let Some(prev) = copy_task.take() {
+                                        prev.abort();
+                                        let _ = prev.await;
+                                    }
+                                    let preview_opts = PreviewOptions::for_target(url);
+                                    match preview::tui::run_preview_tui_on_session(
+                                        &mut session,
+                                        &mut events,
+                                        &mut signals,
+                                        preview_opts,
+                                        cfg.paths.clone(),
+                                        &state.theme,
+                                        None,
+                                    )
+                                    .await
+                                    {
+                                        Ok(()) => {
+                                            state.status_toast =
+                                                Some((format!("Finished preview: {title}"), false));
+                                        }
+                                        Err(err) => {
+                                            state.status_toast =
+                                                Some((format!("Preview failed: {err}"), true));
+                                        }
+                                    }
+                                }
                                 SearchAction::Quit => break Ok(()),
                             }
                         }
@@ -1082,9 +1222,48 @@ pub async fn run_search_plain(query: &str, cfg: SearchRunConfig) -> Result<()> {
         if !outcome.failed.is_empty() && outcome.downloaded_files.is_empty() {
             return Err(TunrError::Download(outcome.failed[0].error.clone()));
         }
+    } else if cfg.list_mode {
+        let top = &results[0];
+        let paths = match cfg.paths.clone() {
+            Some(p) => p,
+            None => tokio::task::spawn_blocking(AppPaths::resolve)
+                .await
+                .map_err(|err| TunrError::Async(err.to_string()))??,
+        };
+        let comment = format_list_comment(&top.title, top.channel.as_deref());
+        let list_path = paths.download_list_path.clone();
+        let url = top.url.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            link::append_url_to_link_file(&list_path, &url, Some(&comment))
+        })
+        .await
+        .map_err(|err| TunrError::Async(err.to_string()))??;
+        match outcome {
+            AppendLinkOutcome::Added { total_count } => {
+                println!(
+                    "Added #1 to download list ({}, {total_count} queued): {}",
+                    paths.download_list_path.display(),
+                    top.title
+                );
+            }
+            AppendLinkOutcome::AlreadyPresent { total_count } => {
+                println!(
+                    "Already in download list ({}, {total_count} queued): {}",
+                    paths.download_list_path.display(),
+                    top.title
+                );
+            }
+        }
     }
 
     Ok(())
+}
+
+fn format_list_comment(title: &str, channel: Option<&str>) -> String {
+    match channel {
+        Some(ch) if !ch.trim().is_empty() => format!("{title} - {ch}"),
+        _ => title.to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -1384,6 +1563,8 @@ mod tests {
             limit: 10,
             provider: SearchProvider::SoundCloud,
             download_mode: true,
+            list_mode: false,
+            queued_count: 0,
             format: DownloadFormat::Mp4,
             paths: None,
             dest: Some(PathBuf::from("/tmp/music")),
@@ -1539,5 +1720,55 @@ mod tests {
         let (live_x, live_y) = find_text_pos(&terminal, "LIVE");
         assert_eq!(buf[(live_x, live_y)].fg, light.live.to_color());
         assert_eq!(buf[(live_x, live_y)].bg, light_bg);
+    }
+
+    #[test]
+    fn list_mode_and_dl_shortcuts_dispatch_expected_actions() {
+        // Browse mode supports `d` (download) and `l` (add to download list) shortcuts directly.
+        let mut browse = SearchAppState::with_ascii(Some("lofi".to_string()), 10, true);
+        browse.apply_search_result(Ok(sample_results(2)));
+        assert_eq!(
+            browse.handle_key(key(KeyCode::Char('d'), KeyModifiers::NONE, KeyEventKind::Press)),
+            Some(SearchAction::DownloadUrl {
+                url: "https://www.youtube.com/watch?v=id1".to_string(),
+                title: "Sample Track 1".to_string(),
+            })
+        );
+        assert_eq!(
+            browse.handle_key(key(KeyCode::Char('l'), KeyModifiers::NONE, KeyEventKind::Press)),
+            Some(SearchAction::AddToList {
+                url: "https://www.youtube.com/watch?v=id1".to_string(),
+                title: "Sample Track 1".to_string(),
+                channel: Some("Artist 1".to_string()),
+            })
+        );
+        assert_eq!(
+            browse.handle_key(key(KeyCode::Char('p'), KeyModifiers::NONE, KeyEventKind::Press)),
+            Some(SearchAction::PreviewUrl {
+                url: "https://www.youtube.com/watch?v=id1".to_string(),
+                title: "Sample Track 1".to_string(),
+            })
+        );
+
+        // List mode (`-l`) shows LIST badge, footer hint, and Enter dispatches AddToList.
+        let mut list_state = SearchAppState::with_ascii(Some("synth".to_string()), 10, true)
+            .with_list_mode(true, 3);
+        list_state.apply_search_result(Ok(sample_results(2)));
+
+        let mut terminal = Terminal::new(TestBackend::new(110, 14)).unwrap();
+        terminal.draw(|f| list_state.render(f)).unwrap();
+        let rendered = buffer_text(&terminal);
+        assert!(rendered.contains("LIST:3"));
+        assert!(rendered.contains("Enter:Add to list"));
+        assert!(rendered.contains("d:Download"));
+
+        assert_eq!(
+            list_state.handle_key(key(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Press)),
+            Some(SearchAction::AddToList {
+                url: "https://www.youtube.com/watch?v=id1".to_string(),
+                title: "Sample Track 1".to_string(),
+                channel: Some("Artist 1".to_string()),
+            })
+        );
     }
 }

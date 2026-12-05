@@ -1,7 +1,9 @@
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
 use crate::error::{Result, TunrError};
+use crate::paths::{lock_path_for, with_file_lock, write_text_atomic};
 
 /// Conditional expression parsed from one non-empty line in a `.link` file.
 ///
@@ -333,6 +335,211 @@ pub fn parse_link_file(path: &Path) -> Result<Vec<LinkStatement>> {
     Ok(statements)
 }
 
+/// Outcome of appending a URL to the workspace download list `.link` file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppendLinkOutcome {
+    Added { total_count: usize },
+    AlreadyPresent { total_count: usize },
+}
+
+/// Snapshot of parsed statements from the workspace download list `.link` file,
+/// preserving each statement's normalized expression text for lock-safe post-download clearing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadListSnapshot {
+    pub statements: Vec<LinkStatement>,
+    pub statement_exprs: Vec<String>,
+}
+
+/// Summary returned by [`reconcile_download_list_after_run`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClearListSummary {
+    pub removed_count: usize,
+    pub remaining_failed_count: usize,
+    pub remaining_other_count: usize,
+}
+
+fn sanitize_inline_comment(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Append `url` (with optional single-line `# comment`) to a managed `.link` file under an
+/// exclusive advisory file lock, deduplicating exact existing expressions.
+pub fn append_url_to_link_file(
+    path: &Path,
+    url: &str,
+    comment: Option<&str>,
+) -> Result<AppendLinkOutcome> {
+    let trimmed_url = url.trim();
+    if trimmed_url.is_empty() || trimmed_url.chars().any(char::is_whitespace) {
+        return Err(TunrError::InvalidArg(format!(
+            "cannot add invalid URL to download list: '{url}'"
+        )));
+    }
+
+    with_file_lock(&lock_path_for(path), true, || {
+        let existing_raw = if path.exists() {
+            std::fs::read_to_string(path)?
+        } else {
+            String::new()
+        };
+        let content = existing_raw.strip_prefix('\u{FEFF}').unwrap_or(&existing_raw);
+
+        let mut lines: Vec<String> = content.lines().map(ToString::to_string).collect();
+        let mut count = 0usize;
+        let mut already_present = false;
+        for line in &lines {
+            let expr = strip_inline_comment(line);
+            if expr.is_empty() {
+                continue;
+            }
+            count += 1;
+            if expr == trimmed_url {
+                already_present = true;
+            }
+        }
+
+        if already_present {
+            return Ok(AppendLinkOutcome::AlreadyPresent { total_count: count });
+        }
+
+        let formatted = match comment.map(sanitize_inline_comment) {
+            Some(c) if !c.is_empty() => format!("{trimmed_url} # {c}"),
+            _ => trimmed_url.to_string(),
+        };
+        lines.push(formatted);
+        let mut out = lines.join("\n");
+        out.push('\n');
+        write_text_atomic(path, &out)?;
+        Ok(AppendLinkOutcome::Added {
+            total_count: count + 1,
+        })
+    })
+}
+
+/// Count non-empty, non-comment statement lines in a `.link` file (`0` if the file does not exist).
+pub fn count_link_file_entries(path: &Path) -> Result<usize> {
+    if !path.exists() {
+        return Ok(0);
+    }
+    with_file_lock(&lock_path_for(path), false, || {
+        if !path.exists() {
+            return Ok(0);
+        }
+        let raw = std::fs::read_to_string(path)?;
+        let content = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
+        let count = content
+            .lines()
+            .filter(|line| !strip_inline_comment(line).is_empty())
+            .count();
+        Ok(count)
+    })
+}
+
+/// Read and parse a managed download list `.link` file under a shared advisory lock.
+///
+/// Returns an empty snapshot if the file does not exist or contains only blank/comment lines.
+pub fn read_download_list_snapshot(path: &Path) -> Result<DownloadListSnapshot> {
+    if !path.exists() {
+        return Ok(DownloadListSnapshot {
+            statements: Vec::new(),
+            statement_exprs: Vec::new(),
+        });
+    }
+    with_file_lock(&lock_path_for(path), false, || {
+        if !path.exists() {
+            return Ok(DownloadListSnapshot {
+                statements: Vec::new(),
+                statement_exprs: Vec::new(),
+            });
+        }
+        let raw = std::fs::read_to_string(path)?;
+        let content = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
+        let statements = parse_link_str(content, Some(path))?;
+        let statement_exprs: Vec<String> = content
+            .lines()
+            .map(strip_inline_comment)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        Ok(DownloadListSnapshot {
+            statements,
+            statement_exprs,
+        })
+    })
+}
+
+/// Remove succeeded statements from `path` under an exclusive advisory lock, keeping any failed
+/// statements from `snapshot` (for retry) as well as any entries appended concurrently while the
+/// download was in progress.
+pub fn reconcile_download_list_after_run(
+    path: &Path,
+    snapshot: &DownloadListSnapshot,
+    failed_indices: &HashSet<usize>,
+) -> Result<ClearListSummary> {
+    let mut succeeded_to_remove: HashMap<&str, usize> = HashMap::new();
+    let mut failed_remaining_target: HashMap<&str, usize> = HashMap::new();
+
+    for (idx, expr) in snapshot.statement_exprs.iter().enumerate() {
+        if failed_indices.contains(&idx) {
+            *failed_remaining_target.entry(expr.as_str()).or_insert(0) += 1;
+        } else {
+            *succeeded_to_remove.entry(expr.as_str()).or_insert(0) += 1;
+        }
+    }
+
+    with_file_lock(&lock_path_for(path), true, || {
+        let raw = if path.exists() {
+            std::fs::read_to_string(path)?
+        } else {
+            String::new()
+        };
+        let content = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
+
+        let mut kept_lines: Vec<&str> = Vec::new();
+        let mut removed_count = 0usize;
+        let mut kept_failed = 0usize;
+        let mut kept_other = 0usize;
+
+        for line in content.lines() {
+            let expr = strip_inline_comment(line);
+            if expr.is_empty() {
+                continue;
+            }
+            if let Some(rem) = succeeded_to_remove.get_mut(expr)
+                && *rem > 0
+            {
+                *rem -= 1;
+                removed_count += 1;
+                continue;
+            }
+            kept_lines.push(line);
+            if let Some(rem_fail) = failed_remaining_target.get_mut(expr)
+                && *rem_fail > 0
+            {
+                *rem_fail -= 1;
+                kept_failed += 1;
+            } else {
+                kept_other += 1;
+            }
+        }
+
+        let new_content = if kept_lines.is_empty() {
+            String::new()
+        } else {
+            let mut s = kept_lines.join("\n");
+            s.push('\n');
+            s
+        };
+        write_text_atomic(path, &new_content)?;
+
+        Ok(ClearListSummary {
+            removed_count,
+            remaining_failed_count: kept_failed,
+            remaining_other_count: kept_other,
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -591,5 +798,76 @@ mod tests {
         assert_eq!(stmts[0].source_file.as_deref(), Some(valid.as_path()));
         assert_eq!(stmts[0].line_number, Some(1));
         assert_eq!(stmts[0].expr, or(url("https://a.com"), url("https://b.com")));
+    }
+
+    #[test]
+    fn managed_download_list_appends_deduplicates_and_reconciles() {
+        let dir = TempDirGuard::new("managed-list");
+        let list_path = dir.path().join("config").join("download-list.link");
+
+        assert_eq!(count_link_file_entries(&list_path).unwrap(), 0);
+        assert!(read_download_list_snapshot(&list_path).unwrap().statements.is_empty());
+
+        // Append first URL with multi-line comment sanitized to a single line.
+        assert_eq!(
+            append_url_to_link_file(
+                &list_path,
+                "https://example.com/track-1",
+                Some("Track One\n  by Artist"),
+            )
+            .unwrap(),
+            AppendLinkOutcome::Added { total_count: 1 }
+        );
+        // Duplicate URL is not added twice.
+        assert_eq!(
+            append_url_to_link_file(
+                &list_path,
+                "https://example.com/track-1",
+                Some("Different Comment"),
+            )
+            .unwrap(),
+            AppendLinkOutcome::AlreadyPresent { total_count: 1 }
+        );
+        // Append second URL.
+        assert_eq!(
+            append_url_to_link_file(&list_path, "https://example.com/track-2", None).unwrap(),
+            AppendLinkOutcome::Added { total_count: 2 }
+        );
+        assert_eq!(count_link_file_entries(&list_path).unwrap(), 2);
+
+        // Snapshot before download, then simulate a concurrent append during download.
+        let snapshot = read_download_list_snapshot(&list_path).unwrap();
+        assert_eq!(snapshot.statements.len(), 2);
+        append_url_to_link_file(&list_path, "https://example.com/track-3", Some("Concurrent"))
+            .unwrap();
+
+        // Suppose statement #1 (track-2) failed while #0 (track-1) succeeded.
+        let failed: HashSet<usize> = [1].into_iter().collect();
+        let summary = reconcile_download_list_after_run(&list_path, &snapshot, &failed).unwrap();
+        assert_eq!(
+            summary,
+            ClearListSummary {
+                removed_count: 1,
+                remaining_failed_count: 1,
+                remaining_other_count: 1,
+            }
+        );
+
+        let after_partial = read_download_list_snapshot(&list_path).unwrap();
+        assert_eq!(
+            after_partial.statement_exprs,
+            vec![
+                "https://example.com/track-2".to_string(),
+                "https://example.com/track-3".to_string(),
+            ]
+        );
+
+        // Retry succeeds for both remaining entries -> file cleared completely.
+        let clear_all =
+            reconcile_download_list_after_run(&list_path, &after_partial, &HashSet::new()).unwrap();
+        assert_eq!(clear_all.removed_count, 2);
+        assert_eq!(clear_all.remaining_failed_count, 0);
+        assert_eq!(fs::read_to_string(&list_path).unwrap(), "");
+        assert_eq!(count_link_file_entries(&list_path).unwrap(), 0);
     }
 }

@@ -1,14 +1,14 @@
 # Tunr
 
-A fast, cross-platform command-line music player with a background playback daemon, `yt-dlp` search and download integration, and an interactive terminal UI (TUI).
+A fast, cross-platform command-line music player with a background playback daemon, `yt-dlp` search/preview/download integration, an interactive terminal UI (TUI) with colored ASCII video preview, and a native shared-library plugin system.
 
-> **Personal Use Only:** Tunr (including `tunr download`, `.link` batch downloading, and `tunr search`) is meant for personal, non-commercial use only and not for commercial distribution. See [`LEGAL.md`](LEGAL.md) for details; source code is licensed under the PolyForm Noncommercial License 1.0.0 ([`LICENSE`](LICENSE.md)).
+> **Personal Use Only:** Tunr (including `tunr download`, `.link` batch downloading, `tunr search`, and `tunr preview`) is meant for personal, non-commercial use only and not for commercial distribution. See [`LEGAL.md`](LEGAL.md) for details; source code is licensed under the PolyForm Noncommercial License 1.0.0 ([`LICENSE`](LICENSE.md)).
 
 ## Prerequisites
 
 - **Rust toolchain** (edition 2024) if building from source (`cargo install` / `cargo build`).
-- **`yt-dlp`** in `PATH` (or `~/.local/bin`) for `tunr search` and `tunr download`.
-- **`ffmpeg` / `ffprobe`** in `PATH` for audio extraction, format conversion, metadata tagging, and thumbnail embedding.
+- **`yt-dlp`** in `PATH` (or `~/.local/bin`) for `tunr search`, `tunr preview` (remote URLs), and `tunr download`.
+- **`ffmpeg` / `ffprobe`** in `PATH` for `tunr preview` audio/video streaming, audio extraction, format conversion, metadata tagging, and thumbnail embedding.
 
 ## Installation
 
@@ -98,17 +98,20 @@ Then launch the interactive TUI or use CLI subcommands:
 
 ```bash
 tunr                  # Launch interactive TUI (same as `tunr tui`)
-tunr search "lofi"    # Search YouTube interactively
+tunr search "lofi"    # Search YouTube interactively (p: preview, d: download, l: queue)
+tunr preview <URL>    # Stream audio & colored ASCII video without downloading
+tunr download         # Download tracks queued via `tunr search -l` and auto-clear the list
 ```
 
 ## Core Commands
 
 | Command | Description |
 | --- | --- |
-| `tunr init <path>` | Initialize a workspace for config, library index, playlists, and downloads |
+| `tunr init <path>` | Initialize a workspace for config, library index, playlists, music, and plugins |
 | `tunr tui` (or `tunr`) | Launch the interactive player TUI |
-| `tunr search [OPTIONS] [QUERY...]` | Search supported providers via `yt-dlp`, copy URLs, or download tracks/videos |
-| `tunr download [OPTIONS] <URL\|LINK_FILE...>` | Download media via `yt-dlp` from URLs or `.link` batch files and auto-index audio tracks into the library |
+| `tunr search [OPTIONS] [QUERY...]` | Search supported providers via `yt-dlp`, copy URLs, preview, queue, or download tracks/videos |
+| `tunr preview [OPTIONS] <URL\|PATH>` | Stream and preview a media URL or local file in an interactive TUI with controllable progress bar, resolution slider, and colored ASCII/half-block video |
+| `tunr download [OPTIONS] [URL\|LINK_FILE...]` | Download media via `yt-dlp` from URLs, `.link` batch files, or the managed workspace download list (when omitted) and auto-index audio tracks |
 | `tunr add [-p <PLAYLIST>] [-f \| -e] [<PATH> \| -s <SONG>]` | Add an audio file, folder (`-f`), or existing library song (`-e` / `-s` with `-p`) to the library and/or a playlist |
 | `tunr update` | Rescan workspace (and configured download directory) for new, moved, or removed audio files |
 | `tunr list [songs\|playlists]` | List indexed songs and playlists with 1-based numbers |
@@ -181,7 +184,7 @@ tunr update
 ### Behavior
 
 - **Zero-argument command**: `tunr update` takes no positional arguments or flags.
-- **Scanned roots**: Recursively scans your workspace `working_dir` (automatically skipping the internal `config` and `playlists` directories and `.tunr-dl-tmp` staging folders), plus your configured `download_dest` directory if it lives outside `working_dir`.
+- **Scanned roots**: Recursively scans your workspace `working_dir` (automatically skipping the internal `config`, `playlists`, and `plugins` directories and `.tunr-dl-tmp` staging folders), plus your configured `download_dest` directory if it lives outside `working_dir`.
 - **Move & rename relinking**: Uniquely matched moved or renamed audio files within the scanned roots are relinked in place, preserving their song IDs and existing playlist memberships.
 - **Scoped missing-file pruning**: Missing audio files whose paths are inside the scanned roots are removed from the library index and playlists, while songs imported from external paths outside the scanned roots are left untouched.
 - **Automatic TUI reload**: If the interactive `tunr` TUI is open, it detects changes to `library.json` and reloads the updated library automatically.
@@ -382,7 +385,7 @@ Launch the full-screen player UI with `tunr` (or `tunr tui`):
 
 ## Themes
 
-Tunr's interactive TUIs (`tunr`, `tunr search`, and `tunr download`) support customizable color themes stored in `themes.json`:
+Tunr's interactive TUIs (`tunr`, `tunr search`, `tunr preview`, and `tunr download`) support customizable color themes stored in `themes.json`:
 
 - **File location**: Workspace `<working-dir>/config/themes.json` (seeded on `tunr init`), falling back to your global config directory (`$XDG_CONFIG_HOME/tunr/themes.json`, `~/.config/tunr/themes.json`, `~/Library/Application Support/tunr/themes.json` on macOS, or `%APPDATA%\tunr\themes.json` on Windows) when no workspace `themes.json` exists.
 - **Built-in themes**: `tunr-dark` (default, preserves your terminal background via `"reset"`), `tunr-light`, `rose-pine`, `nord`, and `dracula`.
@@ -431,25 +434,27 @@ Plugins are auto-discovered in the following precedence order (highest first; bu
 ### Managing Plugins
 
 ```bash
-tunr plugin list                       # List discovered plugins and active commands
-tunr plugin list --all                 # Include shadowed plugins and full diagnostics
-tunr plugin install ./libmy_plugin.so  # Validate ABI & install into workspace plugins/
-tunr plugin install --global ./my.dll  # Install into global plugins directory
-tunr plugin info my-plugin             # Inspect metadata, ABI version, commands, warnings
-tunr plugin disable my-plugin          # Disable without deleting the shared library
-tunr plugin enable my-plugin           # Re-enable a disabled plugin
-tunr plugin remove my-plugin           # Remove installed shared library
-tunr plugin path                       # Print active workspace (or --global) plugins dir
+tunr plugin list                             # List discovered plugins and active commands
+tunr plugin list --all                       # Include shadowed plugins and full diagnostics
+tunr plugin install ./libmy_plugin.so        # Validate ABI & install into workspace plugins/
+tunr plugin install --global --force ./a.dll # Install/overwrite in global plugins directory
+tunr plugin info my-plugin                   # Inspect metadata, ABI version, commands, warnings
+tunr plugin disable my-plugin [--global]     # Disable without deleting the shared library
+tunr plugin enable my-plugin [--global]      # Re-enable a disabled plugin
+tunr plugin remove my-plugin [--global]      # Remove installed shared library
+tunr plugin path [--global]                  # Print active workspace (or global) plugins dir
 ```
 
 ### Authoring Plugins
 
-- **Rust (`tunr-plugin-sdk`)**: Depend on `crates/tunr-plugin-sdk` in a `crate-type = ["cdylib"]` crate and use `tunr_plugin_sdk::export_plugin!`. See [`examples/hello-plugin`](examples/hello-plugin/src/lib.rs) for a complete working example using arguments, `ctx.library()`, `ctx.playback()`, and `ctx.config()`.
+- **Rust (`tunr-plugin-sdk`)**: Depend on `crates/tunr-plugin-sdk` in a `crate-type = ["cdylib"]` crate and use `tunr_plugin_sdk::export_plugin!`. See [`examples/hello-plugin`](examples/hello-plugin/src/lib.rs) for a complete working example.
 - **C / C++ / Zig (`tunr_plugin.h`)**: Include [`crates/tunr-plugin-sdk/include/tunr_plugin.h`](crates/tunr-plugin-sdk/include/tunr_plugin.h), export `tunr_plugin_entry`, and invoke Host API operations via `tunr_host_call`. See [`examples/c-plugin`](examples/c-plugin/README.md).
+- **Host API capabilities**: Plugins receive parsed & raw CLI arguments and can call typed Host APIs for workspace/global paths, full Library read/write (songs, playlists, workspace updates), background playback daemon IPC controls (`play`, `pause`, `resume`, `stop`, `next`, `prev`, `seek`, `set_volume`, `status`), workspace config, and per-plugin persistent JSON config.
+- **Troubleshooting & Testing**: Run `tunr plugin list --all` or `tunr plugin info <name>` to view structured load errors, ABI mismatch hints, and registry warnings (such as corrupt `plugins.json` or invalid `TUNR_PLUGIN_PATH` entries). Attempting to run a command from a disabled plugin prints a direct `tunr plugin enable <name>` hint. Run `just test-plugins` (or `make test-plugins`) to build the reference plugin and execute end-to-end integration tests.
 
 ## `tunr search`
 
-Search curated providers via `yt-dlp`, browse results in a TUI (or print to stdout with `--no-tui`), copy track URLs to the clipboard, or download results directly with `-d` / `--download`.
+Search curated providers via `yt-dlp`, browse results in a TUI (or print to stdout with `--no-tui`), copy track URLs to the clipboard, queue tracks into the workspace download list (`-l` / `--list`), or download results directly with `-d` / `--download`.
 
 ### Options
 
@@ -459,11 +464,12 @@ Search curated providers via `yt-dlp`, browse results in a TUI (or print to stdo
 | `--set-limit <N>` | Persist default result limit (`1..=100`) to workspace `config.json` |
 | `-p`, `--provider <URL>` | Search provider for this run (name, prefix, or URL) |
 | `-pd`, `--provider-default <URL>` | Persist default search provider to workspace `config.json` |
-| `-d`, `--download` | Enable download mode (`Enter` downloads in TUI; `--no-tui` downloads result `#1`) |
+| `-d`, `--download` | Enable download mode (`Enter` downloads in TUI; `--no-tui` downloads result `#1`; conflicts with `-l`) |
+| `-l`, `--list` | Enable download-list mode (`Enter` appends to workspace `config/download-list.link`; `--no-tui` appends result `#1`; conflicts with `-d`) |
 | `--dest <DIR>` | Override download destination directory when `-d` is enabled |
 | `-f`, `--format <FORMAT>` | Download format for this run when `-d` is enabled |
 | `-fd`, `-format-default`, `--format-default <FORMAT>` | Persist default download format for `search -d` to workspace `config.json` |
-| `--no-tui` | Print search results to stdout (and download `#1` when `-d` is set) |
+| `--no-tui` | Print search results to stdout (and download `#1` with `-d` or queue `#1` with `-l`) |
 
 Note: You can run `tunr search` with `--set-limit`, `-pd`/`--provider-default`, or `-fd`/`--format-default` without a query to save defaults directly.
 
@@ -471,8 +477,11 @@ Note: You can run `tunr search` with `--set-limit`, `-pd`/`--provider-default`, 
 
 - `↑`/`↓` or `j`/`k` (plus `PgUp`/`PgDn`/`g`/`G`): navigate results
 - `/`: start or edit search query
-- `Enter`: copy selected URL (browse mode) or download selected item (`-d` / `--download` mode)
-- `y`: copy selected URL (works in both browse and download modes)
+- `Enter`: copy selected URL (browse mode), download selected item (`-d` / `--download`), or add to download list (`-l` / `--list`)
+- `d`: download selected item immediately (works in any mode)
+- `l`: append selected item to the workspace download list (`config/download-list.link`, works in any mode)
+- `p`: stream and preview selected item in the preview TUI (works in any mode)
+- `y`: copy selected URL (works in any mode)
 - `q` / `Esc`: quit
 
 ### Examples
@@ -488,8 +497,12 @@ tunr search -p sc "chill beats"
 # Save default provider and default search download format without running a search
 tunr search -pd soundcloud -fd .mp4
 
-# Search and download interactively (Press Enter on a result to download, y to copy URL)
+# Search and download interactively (Enter/d: download, p: preview, l: queue, y: copy URL)
 tunr search -d -f .mp3 --dest ~/Music/Downloads "jazz piano"
+
+# Search and queue tracks into the workspace download list, then download & auto-clear it
+tunr search -l "synthwave"
+tunr download
 
 # Download top MP4 video result non-interactively
 tunr search --no-tui -d -f mp4 --dest ~/Videos "live session"
@@ -504,9 +517,59 @@ Settings resolve in the following order (highest priority first):
 - **Search download format**: `-f`/`--format` -> `-fd`/`-format-default`/`--format-default` -> `TUNR_SEARCH_FORMAT` -> workspace `config.json` -> `mp3`
 - **Download destination** (`search -d` and `download`): `--dest` -> saved destination (`download --set-dest`) -> `TUNR_DEST` -> workspace `config.json`
 
+## `tunr preview`
+
+Stream and preview a remote media URL (YouTube, SoundCloud, or any `yt-dlp`-supported link) or local audio/video file in an interactive TUI without saving files to disk. Displays colored ASCII or Unicode half-block video synced to the audio clock (or a live colored PCM audio visualizer for audio-only tracks), and automatically pauses/resumes an active background Tunr playback daemon.
+
+### Options
+
+| Flag / Argument | Description |
+| --- | --- |
+| `<URL\|PATH>` | Remote media URL or local audio/video file path |
+| `--no-video`, `--audio-only` | Disable video rendering and display the live audio visualizer instead |
+| `--video-mode <MODE>` | Initial render style: `ascii-color` (default), `halfblock` (`▀` 2× vertical detail), or `ascii` (monochrome) |
+| `--color-mode <MODE>` | Color depth: `truecolor` (24-bit RGB, default), `ansi256`, or `ansi16` |
+| `-r`, `--resolution <RES>` | Preferred maximum video stream resolution: `360` (default), `480`, or `720` (also accepts `360p`/`480p`/`720p`) |
+| `--fps <FPS>` | Target video framerate (`1..=60`, default `30`) |
+| `--start <SECONDS>` | Initial playback start offset in seconds (default `0`) |
+
+### Interactive Preview TUI Controls
+
+- `←`/`→` (or `h`/`l`): seek backward/forward by `5` seconds on the progress bar (`Shift+←`/`Shift+→` seeks `±15` seconds)
+- `↑`/`↓` or `[`/`]` (plus `r` to cycle): move the interactive resolution slider (`360p` — `480p` — `720p`) without interrupting audio
+- `0` / `Home`: rewind to `00:00`
+- `Space`: pause or resume playback (replays from `00:00` when ended)
+- `-` / `+` (`=`): decrease or increase preview volume by `5%`
+- `v`: toggle video rendering on/off (switches to the audio visualizer without interrupting audio)
+- `m`: cycle video mode (`ASCII+Color` -> `Half-Block` -> `ASCII Mono`)
+- `c`: cycle color depth (`RGB` -> `256` -> `ANSI16`)
+- `q` / `Esc`: quit preview and restore any auto-paused background daemon
+
+### Behavior
+
+- **Workspace-optional**: `tunr preview` works even without `tunr init`. When a workspace is initialized, it automatically applies your active theme and volume, pauses any playing background Tunr daemon on enter, and resumes it on exit.
+- **No audio interruption on resize or quality switch**: Changing resolution (`360p`/`480p`/`720p`), switching video modes (`m`), toggling video (`v`), or resizing the terminal restarts only the video scaler—audio continues smoothly.
+- **Live streams & `NO_COLOR`**: Live streams display `LIVE` on the progress bar (with seeking disabled), and setting `NO_COLOR=1` defaults to monochrome `ascii` mode unless `--video-mode` is passed explicitly.
+
+### Examples
+
+```bash
+# Stream a YouTube track with colored ASCII video at 30 fps
+tunr preview "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+
+# Preview using 2x-resolution Unicode half-blocks at 720p / 30 fps
+tunr preview -r 720 --video-mode halfblock "https://youtu.be/dQw4w9WgXcQ"
+
+# Audio-only streaming preview with live PCM visualizer
+tunr preview --audio-only "https://soundcloud.com/..."
+
+# Preview a local video or audio file starting at 01:00
+tunr preview --start 60 ~/Videos/concert.mp4
+```
+
 ## `tunr download`
 
-Download audio or video via `yt-dlp` from one or more media URLs, `.link` batch files, or a mix of both, and automatically index downloaded audio tracks into your music library.
+Download audio or video via `yt-dlp` from one or more media URLs, `.link` batch files, a mix of both, or—when run with no URLs—the managed workspace download list (`config/download-list.link`), and automatically index downloaded audio tracks into your music library.
 
 > **Legal Reminder:** `tunr download` and `.link` batch downloads are intended strictly for personal, private, non-commercial use and not for commercial distribution. See [`LEGAL.md`](LEGAL.md).
 
@@ -514,7 +577,7 @@ Download audio or video via `yt-dlp` from one or more media URLs, `.link` batch 
 
 | Flag / Argument | Description |
 | --- | --- |
-| `[URL\|LINK_FILE...]` | One or more media URLs or `.link` file paths (required unless `--set-dest` is passed alone) |
+| `[URL\|LINK_FILE...]` | One or more media URLs or `.link` file paths (omit to download the workspace download list `<working-dir>/config/download-list.link` populated via `tunr search -l`) |
 | `-d`, `--dest <DIR>` | Destination directory for this download run |
 | `--set-dest <DIR>` | Persist default download destination directory in workspace `config.json` |
 | `-f`, `--format <FORMAT>` | Target audio/video format (`mp3`, `mp4`, `flac`, `m4a`, `ogg`, `wav`, `aac`; defaults to `mp3`) |
@@ -538,9 +601,21 @@ Any positional argument without `://` ending in `.link` (case-insensitive, such 
   - **`<first> && <other>` (sequential dependency)**: Attempts `<first>`; only if `<first>` succeeds is `<other>` downloaded. If `<first>` fails, `<other>` is skipped and the statement fails.
   - **Precedence & associativity**: Arbitrary chains of `&&` and `||` on a single line are supported, with `&&` binding tighter than `||` and both operators associating left-to-right. Parentheses `(` `)` are not supported.
 
+### Managed Download List (`tunr download` with No Links)
+
+Running `tunr download` without positional URLs or `.link` files (and without `--set-dest` alone) consumes `<working-dir>/config/download-list.link`:
+
+- **Queueing**: Add tracks via `tunr search -l` (or press `l` on any result in Search TUI). Duplicate URLs are skipped automatically, and entries are saved with `# Title - Channel` comments.
+- **Smart auto-clearing**: Once the download finishes, succeeded entries are removed from `download-list.link` under an advisory file lock (leaving the file empty when all succeed). On partial failure, **only** failed entries remain so re-running `tunr download` retries just the failures. Entries concurrently added during a run are preserved, and cancelling (`q` / `Ctrl+C`) leaves the list untouched.
+- **Full flag support**: Combine zero-arg `tunr download` with any download option such as `-f flac`, `-p Favorites`, `-j 4`, `--dest`, or `--no-tui`.
+
 ### Examples
 
 ```bash
+# Download everything queued in config/download-list.link and auto-clear succeeded items
+tunr download
+tunr download -f flac -p Favorites
+
 # Download a single URL as MP3 and index it into the library
 tunr download https://youtube.com/example-youtube-link
 
@@ -589,7 +664,7 @@ Format arguments are case-insensitive and accept an optional leading dot (for ex
 
 ## Legal Notice
 
-Tunr — including `tunr download`, `.link` batch downloading, and `tunr search` — is meant for **personal, private, non-commercial use only** and **not for commercial distribution**, resale, or commercial hosting. You are solely responsible for complying with applicable copyright laws and third-party platform terms of service when using `yt-dlp` or other external tools.
+Tunr — including `tunr download`, `.link` batch downloading, `tunr search`, and `tunr preview` — is meant for **personal, private, non-commercial use only** and **not for commercial distribution**, resale, or commercial hosting. You are solely responsible for complying with applicable copyright laws and third-party platform terms of service when using `yt-dlp` or other external tools.
 
 Please read [`LEGAL.md`](LEGAL.md) for the full legal notice, acceptable-use terms, and warranty disclaimer.
 

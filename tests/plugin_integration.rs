@@ -174,7 +174,7 @@ fn end_to_end_rust_plugin_lifecycle_and_host_api() {
     );
     assert!(!bypass_out.status.success());
 
-    // 9. Disable & re-enable plugin.
+    // 9. Disable & re-enable plugin (disabled command surfaces actionable enable hint).
     let disable_out = run_tunr(
         &xdg_config,
         &xdg_runtime,
@@ -184,6 +184,17 @@ fn end_to_end_rust_plugin_lifecycle_and_host_api() {
     assert!(disable_out.status.success());
     let blocked_hello = run_tunr(&xdg_config, &xdg_runtime, &["hello"], &[]);
     assert!(!blocked_hello.status.success());
+    let blocked_stderr = String::from_utf8_lossy(&blocked_hello.stderr);
+    assert!(
+        blocked_stderr.contains("disabled plugin 'hello-plugin'")
+            && blocked_stderr.contains("tunr plugin enable hello-plugin"),
+        "expected actionable disabled-plugin error, got: {blocked_stderr}"
+    );
+    let blocked_alias = run_tunr(&xdg_config, &xdg_runtime, &["hi"], &[]);
+    assert!(!blocked_alias.status.success());
+    assert!(
+        String::from_utf8_lossy(&blocked_alias.stderr).contains("disabled plugin 'hello-plugin'")
+    );
 
     let enable_out = run_tunr(
         &xdg_config,
@@ -195,7 +206,7 @@ fn end_to_end_rust_plugin_lifecycle_and_host_api() {
     let restored_hello = run_tunr(&xdg_config, &xdg_runtime, &["hello"], &[]);
     assert!(restored_hello.status.success());
 
-    // 10. Corrupt library file in plugins/ does not crash `tunr plugin list` or `tunr status`.
+    // 10. Corrupt library file in plugins/ displays structured error + hint and adds note on unknown commands.
     let corrupt_path = workspace.join("plugins").join(format!(
         "libcorrupt.{}",
         std::env::consts::DLL_EXTENSION
@@ -207,6 +218,16 @@ fn end_to_end_rust_plugin_lifecycle_and_host_api() {
     let list_corrupt_stdout = String::from_utf8_lossy(&list_with_corrupt.stdout);
     assert!(list_corrupt_stdout.contains("libcorrupt"));
     assert!(list_corrupt_stdout.contains("error"));
+    assert!(list_corrupt_stdout.contains("hint:"));
+
+    let unknown_with_corrupt = run_tunr(&xdg_config, &xdg_runtime, &["nonexistent-cmd"], &[]);
+    assert!(!unknown_with_corrupt.status.success());
+    let unknown_stderr = String::from_utf8_lossy(&unknown_with_corrupt.stderr);
+    assert!(
+        unknown_stderr.contains("1 plugin(s) failed to load")
+            && unknown_stderr.contains("tunr plugin list"),
+        "expected broken-plugin hint on unknown command, got: {unknown_stderr}"
+    );
 
     let status_out = run_tunr(&xdg_config, &xdg_runtime, &["status"], &[]);
     assert!(status_out.status.success());

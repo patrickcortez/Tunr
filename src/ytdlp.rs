@@ -270,6 +270,11 @@ pub(crate) fn find_ffmpeg(env: &ToolEnv) -> Option<PathBuf> {
     find_in_env("ffmpeg", env).or_else(|| find_in_env("avconv", env))
 }
 
+/// Locate `ffprobe` (or fallback `avprobe`) in `env`.
+pub(crate) fn find_ffprobe(env: &ToolEnv) -> Option<PathBuf> {
+    find_in_env("ffprobe", env).or_else(|| find_in_env("avprobe", env))
+}
+
 /// Detect an available JavaScript runtime (`deno` preferred, then `node`) for `yt-dlp --js-runtimes`.
 pub(crate) fn detect_js_runtime(env: &ToolEnv) -> Option<String> {
     if let Some(deno_path) = find_in_env("deno", env) {

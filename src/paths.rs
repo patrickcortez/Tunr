@@ -132,6 +132,7 @@ pub struct AppPaths {
     pub working_dir: PathBuf,
     pub config_path: PathBuf,
     pub themes_path: PathBuf,
+    pub download_list_path: PathBuf,
     pub plugins_dir: PathBuf,
     pub plugins_config_path: PathBuf,
     pub playlists_dir: PathBuf,
@@ -157,6 +158,7 @@ impl AppPaths {
             working_dir: data_dir.to_path_buf(),
             config_path: data_dir.join("config").join("config.json"),
             themes_path: data_dir.join("config").join("themes.json"),
+            download_list_path: data_dir.join("config").join("download-list.link"),
             plugins_dir: data_dir.join("plugins"),
             plugins_config_path: data_dir.join("config").join("plugins.json"),
             playlists_dir: data_dir.join("playlists"),
@@ -245,6 +247,7 @@ impl AppPaths {
             working_dir: cfg.working_dir,
             config_path: cfg.config_dir.join("config.json"),
             themes_path: cfg.config_dir.join("themes.json"),
+            download_list_path: cfg.config_dir.join("download-list.link"),
             plugins_dir,
             plugins_config_path: cfg.config_dir.join("plugins.json"),
             library_path: cfg.playlists_dir.join("library.json"),
@@ -1160,8 +1163,8 @@ fn resolve_runtime_paths_with_env(
     }
 }
 
-/// Serialize `value` as pretty JSON and atomically replace `path` via a unique sibling temp file.
-pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+/// Atomically write `bytes` to `path` via a unique sibling temp file and rename.
+pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -1183,10 +1186,9 @@ pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
         }
     };
 
-    let bytes = serde_json::to_vec_pretty(value)?;
     let write_result = (|| -> Result<()> {
         let mut file = File::create(&tmp_path)?;
-        file.write_all(&bytes)?;
+        file.write_all(bytes)?;
         file.sync_all()?;
         Ok(())
     })();
@@ -1202,6 +1204,17 @@ pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Atomically write UTF-8 `text` to `path` via a unique sibling temp file.
+pub fn write_text_atomic(path: &Path, text: &str) -> Result<()> {
+    write_bytes_atomic(path, text.as_bytes())
+}
+
+/// Serialize `value` as pretty JSON and atomically replace `path` via a unique sibling temp file.
+pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(value)?;
+    write_bytes_atomic(path, &bytes)
 }
 
 #[cfg(test)]

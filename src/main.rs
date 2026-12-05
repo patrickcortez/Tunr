@@ -1,9 +1,10 @@
+use std::collections::HashSet;
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::Path;
 
 use tunr::cli::{
     AddInput, Command, ListKind, PlayQuery, PluginAction, ThemeAction, builtin_subcommand_names,
-    needs_plugin_discovery, parse_cli_with_plugins,
+    needs_plugin_discovery, parse_cli_with_registry,
 };
 use tunr::error::{Result, TunrError};
 use tunr::ipc::{self, IpcRequest, PlaybackState, PlaybackStatus};
@@ -12,7 +13,7 @@ use tunr::paths::{self, AppPaths};
 use tunr::plugin::registry::PluginRegistry;
 use tunr::plugin::{self, PluginExecOutcome};
 use tunr::theme::{DEFAULT_THEME_NAME, Theme, ThemesFile};
-use tunr::{daemon, download, download_tui, search, search_tui, tui};
+use tunr::{daemon, download, download_tui, preview, search, search_tui, tui};
 
 #[tokio::main]
 async fn main() {
@@ -40,20 +41,29 @@ async fn run() -> Result<i32> {
     let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     let plugin_registry = if needs_plugin_discovery(&raw_args) {
         run_blocking(move || {
-            let paths_opt = match AppPaths::resolve() {
-                Ok(p) => Some(p),
-                Err(TunrError::NotInitialized(_)) => None,
-                Err(_) => None,
+            let (paths_opt, paths_warn) = match AppPaths::resolve() {
+                Ok(p) => (Some(p), None),
+                Err(TunrError::NotInitialized(_)) => (None, None),
+                Err(err) => (
+                    None,
+                    Some(format!(
+                        "workspace config could not be loaded during plugin discovery: {err}"
+                    )),
+                ),
             };
             let builtins = builtin_subcommand_names();
-            Ok(PluginRegistry::discover(paths_opt.as_ref(), &builtins))
+            let mut reg = PluginRegistry::discover(paths_opt.as_ref(), &builtins);
+            if let Some(w) = paths_warn {
+                reg.push_warning(w);
+            }
+            Ok(reg)
         })
         .await?
     } else {
         PluginRegistry::default()
     };
 
-    let command = parse_cli_with_plugins(plugin_registry.active_commands())?;
+    let command = parse_cli_with_registry(&plugin_registry)?;
     match command {
         Command::Version => {
             println!("tunr {}", env!("CARGO_PKG_VERSION"));
@@ -98,7 +108,7 @@ async fn run() -> Result<i32> {
                 || opts.provider_default.is_some()
                 || opts.format_default.is_some();
 
-            let paths_opt = if saving_defaults || opts.download {
+            let paths_opt = if saving_defaults || opts.download || opts.list {
                 Some(run_blocking(AppPaths::resolve).await?)
             } else {
                 run_blocking(|| Ok(AppPaths::resolve().ok())).await?
@@ -128,7 +138,7 @@ async fn run() -> Result<i32> {
                     run_blocking(move || paths::set_workspace_search_format(&p, format)).await?;
                     println!("Saved default download format: {format}");
                 }
-                if opts.query.is_empty() && !opts.download {
+                if opts.query.is_empty() && !opts.download && !opts.list {
                     return Ok(0);
                 }
             }
@@ -177,10 +187,21 @@ async fn run() -> Result<i32> {
                 .await?;
             }
 
+            let queued_count = if let Some(p) = paths_opt.clone() {
+                run_blocking(move || {
+                    Ok(tunr::link::count_link_file_entries(&p.download_list_path).unwrap_or(0))
+                })
+                .await?
+            } else {
+                0
+            };
+
             let mut cfg = search_tui::SearchRunConfig {
                 limit: effective_limit,
                 provider: effective_provider,
                 download_mode: opts.download,
+                list_mode: opts.list,
+                queued_count,
                 format: effective_format,
                 paths: paths_opt.clone(),
                 dest: opts.dest,
@@ -216,6 +237,27 @@ async fn run() -> Result<i32> {
             search_tui::run_search_plain(&opts.query, cfg).await?;
             return Ok(0);
         }
+        Command::Preview(opts) => {
+            if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+                return Err(TunrError::InvalidArg(
+                    "`tunr preview` requires an interactive terminal (stdin/stdout TTY)".to_string(),
+                ));
+            }
+            let paths_opt = run_blocking(|| Ok(AppPaths::resolve().ok())).await?;
+            let paths_for_theme = paths_opt.clone();
+            let theme_outcome = run_blocking(move || {
+                Ok(paths::load_active_theme_for_paths(paths_for_theme.as_ref()))
+            })
+            .await?;
+            preview::tui::run_preview_tui(
+                opts,
+                paths_opt,
+                theme_outcome.theme,
+                theme_outcome.warning,
+            )
+            .await?;
+            return Ok(0);
+        }
         Command::Theme(action) => {
             run_blocking(move || {
                 let paths_opt = match AppPaths::resolve() {
@@ -240,6 +282,11 @@ async fn run() -> Result<i32> {
             return Ok(0);
         }
         Command::Plugin(action) => {
+            if !matches!(action, PluginAction::List { .. }) {
+                for warn in plugin_registry.warnings() {
+                    eprintln!("warning: {warn}");
+                }
+            }
             run_blocking(move || {
                 let paths_opt = match AppPaths::resolve() {
                     Ok(p) => Some(p),
@@ -260,6 +307,9 @@ async fn run() -> Result<i32> {
             parsed_args,
             requires_workspace,
         } => {
+            for warn in plugin_registry.warnings() {
+                eprintln!("warning: {warn}");
+            }
             let cmd_meta = plugin_registry
                 .find_command(&plugin_name, &command_name)
                 .cloned()
@@ -304,6 +354,7 @@ async fn run_workspace_command(command: Command) -> Result<()> {
         | Command::Init { .. }
         | Command::Daemon(_)
         | Command::Search(_)
+        | Command::Preview(_)
         | Command::Theme(_)
         | Command::Plugin(_)
         | Command::PluginCommand { .. } => {
@@ -595,9 +646,18 @@ async fn run_workspace_command(command: Command) -> Result<()> {
             Ok(())
         }
         Command::Download(opts) => {
-            let opts_for_plan = opts.clone();
-            let plan =
-                run_blocking(move || download::resolve_download_plan(&opts_for_plan)).await?;
+            let (plan, list_snapshot) = if opts.uses_download_list() {
+                let p = paths.clone();
+                let snapshot =
+                    run_blocking(move || download::resolve_download_list_plan(&p)).await?;
+                let plan = snapshot.statements.clone();
+                (plan, Some(snapshot))
+            } else {
+                let opts_for_plan = opts.clone();
+                let plan =
+                    run_blocking(move || download::resolve_download_plan(&opts_for_plan)).await?;
+                (plan, None)
+            };
             let outcome = if plan.is_empty() {
                 download::run_download_plan(&paths, &opts, &plan).await?
             } else if !opts.no_tui
@@ -618,6 +678,30 @@ async fn run_workspace_command(command: Command) -> Result<()> {
             } else {
                 download_tui::run_download_plan_with_line_progress(&paths, &opts, &plan).await?
             };
+            if let Some(snapshot) = list_snapshot {
+                let list_path = paths.download_list_path.clone();
+                let failed_set: HashSet<usize> =
+                    outcome.failed_statement_indices.iter().copied().collect();
+                let clear_summary = run_blocking(move || {
+                    tunr::link::reconcile_download_list_after_run(
+                        &list_path,
+                        &snapshot,
+                        &failed_set,
+                    )
+                })
+                .await?;
+                if clear_summary.remaining_failed_count == 0 {
+                    println!(
+                        "Cleared download list ({} item(s) downloaded).",
+                        clear_summary.removed_count
+                    );
+                } else {
+                    println!(
+                        "Cleared {} succeeded item(s) from download list; {} failed item(s) kept for retry.",
+                        clear_summary.removed_count, clear_summary.remaining_failed_count
+                    );
+                }
+            }
             if let Some(saved_dest) = &outcome.saved_dest {
                 println!(
                     "Saved default download destination: {}",

@@ -640,9 +640,16 @@ pub unsafe fn invoke_init_handler(
     match result {
         Ok(Ok(())) => TUNR_OK,
         Ok(Err(err)) => err.code,
-        Err(_) => {
+        Err(panic_payload) => {
+            let msg = if let Some(s) = panic_payload.downcast_ref::<&str>() {
+                format!("plugin init panicked: {s}")
+            } else if let Some(s) = panic_payload.downcast_ref::<String>() {
+                format!("plugin init panicked: {s}")
+            } else {
+                "plugin init panicked with non-string payload".to_string()
+            };
             if let Ok(host) = unsafe { Host::from_raw(raw_host) } {
-                host.set_error("plugin init panicked");
+                host.set_error(&msg);
             }
             TUNR_ERR_PANIC
         }

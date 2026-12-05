@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use crate::paths::{self, AppPaths};
 use crate::platform::is_shared_library_path;
 use crate::plugin::{
-    DiscoveredPlugin, PluginCommandMeta, PluginMeta, PluginScope, PluginStatus, load_plugins_state,
-    loader,
+    DiscoveredPlugin, PluginCommandMeta, PluginDiagnostic, PluginMeta, PluginScope, PluginStatus,
+    load_plugins_state, loader,
 };
 
 /// Result of scanning plugin directories and resolving active CLI commands.
@@ -17,6 +17,7 @@ use crate::plugin::{
 pub struct PluginRegistry {
     plugins: Vec<DiscoveredPlugin>,
     active_commands: Vec<PluginCommandMeta>,
+    warnings: Vec<String>,
 }
 
 impl PluginRegistry {
@@ -27,32 +28,47 @@ impl PluginRegistry {
     pub fn discover(paths: Option<&AppPaths>, builtin_names: &HashSet<String>) -> Self {
         let no_plugins = is_no_plugins_env_set(std::env::var_os("TUNR_NO_PLUGINS").as_deref());
         let env_dirs: Vec<PathBuf> = std::env::var_os("TUNR_PLUGIN_PATH")
-            .map(|raw| std::env::split_paths(&raw).filter(|p| !p.as_os_str().is_empty()).collect())
+            .map(|raw| {
+                std::env::split_paths(&raw)
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .collect()
+            })
             .unwrap_or_default();
 
         let workspace_dir = paths.map(|p| p.plugins_dir.clone());
         let global_dir = paths::resolve_global_plugins_dir().ok();
 
+        let mut warnings = Vec::new();
         let mut disabled = BTreeSet::new();
-        if let Ok(global_state_path) = paths::resolve_global_plugins_config_path()
-            && let Ok(state) = load_plugins_state(&global_state_path)
-        {
-            disabled.extend(state.disabled);
+        if let Ok(global_state_path) = paths::resolve_global_plugins_config_path() {
+            match load_plugins_state(&global_state_path) {
+                Ok(state) => disabled.extend(state.disabled),
+                Err(err) => warnings.push(format!(
+                    "failed to load global plugin state {}: {err}",
+                    global_state_path.display()
+                )),
+            }
         }
-        if let Some(p) = paths
-            && let Ok(state) = load_plugins_state(&p.plugins_config_path)
-        {
-            disabled.extend(state.disabled);
+        if let Some(p) = paths {
+            match load_plugins_state(&p.plugins_config_path) {
+                Ok(state) => disabled.extend(state.disabled),
+                Err(err) => warnings.push(format!(
+                    "failed to load workspace plugin state {}: {err}",
+                    p.plugins_config_path.display()
+                )),
+            }
         }
 
-        Self::discover_with_dirs(
+        let mut reg = Self::discover_with_dirs(
             env_dirs,
             workspace_dir,
             global_dir,
             disabled,
             builtin_names,
             no_plugins,
-        )
+        );
+        reg.warnings.splice(0..0, warnings);
+        reg
     }
 
     /// Testable discovery core with explicit directories and disabled set.
@@ -70,14 +86,20 @@ impl PluginRegistry {
 
         let mut candidate_files: Vec<(PluginScope, PathBuf)> = Vec::new();
         let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
+        let mut warnings = Vec::new();
 
         let mut push_dir = |scope: PluginScope, dir: PathBuf| {
             let key = crate::platform::canonicalize_clean(&dir).unwrap_or_else(|_| dir.clone());
             if !seen_dirs.insert(key) {
                 return;
             }
-            for file in list_shared_libraries_sorted(&dir) {
-                candidate_files.push((scope, file));
+            match list_shared_libraries_sorted(&dir, scope == PluginScope::Env) {
+                Ok(files) => {
+                    for file in files {
+                        candidate_files.push((scope, file));
+                    }
+                }
+                Err(msg) => warnings.push(msg),
             }
         };
 
@@ -91,21 +113,23 @@ impl PluginRegistry {
             push_dir(PluginScope::Global, dir);
         }
 
-        let inspected: Vec<(PluginScope, PathBuf, crate::error::Result<PluginMeta>)> =
+        let inspected: Vec<(PluginScope, PathBuf, std::result::Result<PluginMeta, PluginDiagnostic>)> =
             candidate_files
                 .into_iter()
                 .map(|(scope, path)| {
-                    let res = loader::inspect_plugin_library(&path);
+                    let res = loader::inspect_plugin_library_detailed(&path);
                     (scope, path, res)
                 })
                 .collect();
 
-        Self::from_inspected(inspected, &disabled, builtin_names)
+        let mut reg = Self::from_inspected(inspected, &disabled, builtin_names);
+        reg.warnings.extend(warnings);
+        reg
     }
 
     /// Pure resolution step from inspected metadata (enables deterministic unit tests without `.so` files).
     pub(crate) fn from_inspected(
-        inspected: Vec<(PluginScope, PathBuf, crate::error::Result<PluginMeta>)>,
+        inspected: Vec<(PluginScope, PathBuf, std::result::Result<PluginMeta, PluginDiagnostic>)>,
         disabled: &BTreeSet<String>,
         builtin_names: &HashSet<String>,
     ) -> Self {
@@ -117,12 +141,12 @@ impl PluginRegistry {
         for (scope, path, res) in inspected {
             let meta = match res {
                 Ok(m) => m,
-                Err(err) => {
+                Err(diag) => {
                     plugins.push(DiscoveredPlugin {
                         path,
                         scope,
                         meta: None,
-                        status: PluginStatus::LoadError(err.to_string()),
+                        status: PluginStatus::LoadError(diag),
                         active_commands: Vec::new(),
                         warnings: Vec::new(),
                     });
@@ -218,7 +242,16 @@ impl PluginRegistry {
         Self {
             plugins,
             active_commands,
+            warnings: Vec::new(),
         }
+    }
+
+    pub fn push_warning(&mut self, warning: impl Into<String>) {
+        self.warnings.push(warning.into());
+    }
+
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
     }
 
     pub fn plugins(&self) -> &[DiscoveredPlugin] {
@@ -241,6 +274,32 @@ impl PluginRegistry {
             .iter()
             .find(|c| c.plugin_name == plugin_name && c.name == command_name)
     }
+
+    /// If `token` matches a command name or alias belonging to a **disabled** plugin,
+    /// return that plugin's name for actionable error messaging.
+    pub fn find_disabled_command_owner(&self, token: &str) -> Option<&str> {
+        for plugin in &self.plugins {
+            if plugin.status != PluginStatus::Disabled {
+                continue;
+            }
+            if let Some(meta) = &plugin.meta {
+                for cmd in &meta.commands {
+                    if cmd.name == token || cmd.aliases.iter().any(|a| a == token) {
+                        return Some(meta.name.as_str());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Return the count of discovered plugins that failed to load.
+    pub fn load_error_count(&self) -> usize {
+        self.plugins
+            .iter()
+            .filter(|p| matches!(p.status, PluginStatus::LoadError(_)))
+            .count()
+    }
 }
 
 pub(crate) fn is_no_plugins_env_set(raw: Option<&OsStr>) -> bool {
@@ -250,22 +309,43 @@ pub(crate) fn is_no_plugins_env_set(raw: Option<&OsStr>) -> bool {
     matches!(val.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
 }
 
-fn list_shared_libraries_sorted(dir: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
+fn list_shared_libraries_sorted(
+    dir: &Path,
+    warn_if_missing: bool,
+) -> std::result::Result<Vec<PathBuf>, String> {
+    if !dir.exists() {
+        if warn_if_missing {
+            return Err(format!(
+                "TUNR_PLUGIN_PATH entry does not exist: {}",
+                dir.display()
+            ));
+        }
+        return Ok(Vec::new());
+    }
+    if !dir.is_dir() {
+        return Err(format!(
+            "plugin directory path is not a directory: {}",
+            dir.display()
+        ));
+    }
+    let entries = fs::read_dir(dir).map_err(|err| {
+        format!(
+            "failed to read plugin directory {}: {err}",
+            dir.display()
+        )
+    })?;
     let mut files: Vec<PathBuf> = entries
         .filter_map(|e| e.ok().map(|entry| entry.path()))
         .filter(|path| path.is_file() && is_shared_library_path(path))
         .collect();
     files.sort();
-    files
+    Ok(files)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::TunrError;
+    use crate::plugin::PluginErrorKind;
 
     fn sample_meta(plugin: &str, cmds: &[(&str, &[&str])]) -> PluginMeta {
         PluginMeta {
@@ -319,7 +399,10 @@ mod tests {
             (
                 PluginScope::Global,
                 PathBuf::from("/global/plugins/libbroken.so"),
-                Err(TunrError::Plugin("bad symbol".to_string())),
+                Err(PluginDiagnostic::new(
+                    PluginErrorKind::MissingEntrySymbol,
+                    "bad symbol",
+                )),
             ),
         ];
 
@@ -355,12 +438,33 @@ mod tests {
         let inspected = vec![(
             PluginScope::Workspace,
             PathBuf::from("/ws/plugins/libalpha.so"),
-            Ok(sample_meta("alpha", &[("hello", &[])])),
+            Ok(sample_meta("alpha", &[("hello", &["hi"])])),
         )];
 
         let reg = PluginRegistry::from_inspected(inspected, &disabled, &builtins);
         assert_eq!(reg.plugins()[0].status, PluginStatus::Disabled);
         assert!(reg.active_commands().is_empty());
+        assert_eq!(reg.find_disabled_command_owner("hello"), Some("alpha"));
+        assert_eq!(reg.find_disabled_command_owner("hi"), Some("alpha"));
+        assert_eq!(reg.find_disabled_command_owner("unknown"), None);
+    }
+
+    #[test]
+    fn missing_env_plugin_dir_records_registry_warning() {
+        let missing = std::env::temp_dir().join(format!(
+            "tunr-missing-plugin-dir-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let reg = PluginRegistry::discover_with_dirs(
+            vec![missing],
+            None,
+            None,
+            BTreeSet::new(),
+            &HashSet::new(),
+            false,
+        );
+        assert_eq!(reg.warnings().len(), 1);
+        assert!(reg.warnings()[0].contains("TUNR_PLUGIN_PATH"));
     }
 
     #[test]

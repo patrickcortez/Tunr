@@ -18,7 +18,7 @@ use tokio::task::JoinSet;
 
 use crate::error::{Result, TunrError};
 use crate::library::{AddSummary, Library};
-use crate::link::{self, DownloadTarget, LinkExpr, LinkStatement};
+use crate::link::{self, DownloadListSnapshot, DownloadTarget, LinkExpr, LinkStatement};
 use crate::paths::{AppPaths, load_workspace_config, set_workspace_download_dest};
 use crate::platform::canonicalize_clean;
 use crate::ytdlp::{self, ToolEnv};
@@ -115,6 +115,14 @@ pub struct DownloadOptions {
     pub no_tui: bool,
 }
 
+impl DownloadOptions {
+    /// Return `true` when no URLs, `.link` files, or `--set-dest` were provided,
+    /// indicating that `tunr download` should consume `<working-dir>/config/download-list.link`.
+    pub fn uses_download_list(&self) -> bool {
+        self.urls.is_empty() && self.targets.is_empty() && self.set_dest.is_none()
+    }
+}
+
 /// Transition kind for a conditional step inside a `.link` statement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StepTransition {
@@ -193,6 +201,7 @@ pub struct DownloadOutcome {
     pub downloaded_files: Vec<PathBuf>,
     pub warnings: Vec<String>,
     pub failed: Vec<DownloadFailure>,
+    pub failed_statement_indices: Vec<usize>,
     pub add_summary: Option<AddSummary>,
 }
 
@@ -359,6 +368,20 @@ pub fn resolve_download_plan(opts: &DownloadOptions) -> Result<Vec<LinkStatement
         }
     }
     Ok(plan)
+}
+
+/// Load and parse the workspace managed download list (`<working-dir>/config/download-list.link`).
+///
+/// Fails with an actionable [`TunrError::InvalidArg`] if the list does not exist or has no entries.
+pub fn resolve_download_list_plan(paths: &AppPaths) -> Result<DownloadListSnapshot> {
+    let snapshot = link::read_download_list_snapshot(&paths.download_list_path)?;
+    if snapshot.statements.is_empty() {
+        return Err(TunrError::InvalidArg(format!(
+            "download list is empty ({}); add tracks with `tunr search -l` or pass <URL|LINK_FILE...>",
+            paths.download_list_path.display()
+        )));
+    }
+    Ok(snapshot)
 }
 
 /// Download tracks concurrently with `yt-dlp` and optionally index them into the workspace library.
@@ -566,17 +589,24 @@ async fn run_download_plan_with_env_and_progress(
     let mut downloaded_files = Vec::new();
     let mut warnings = Vec::new();
     let mut failed = Vec::new();
+    let mut failed_statement_indices = Vec::new();
     for (idx, slot) in slots.into_iter().enumerate() {
         match slot {
             Some(res) => {
+                if !res.succeeded {
+                    failed_statement_indices.push(idx);
+                }
                 downloaded_files.extend(res.downloaded_files);
                 warnings.extend(res.warnings);
                 failed.extend(res.unhandled_failures);
             }
-            None => failed.push(DownloadFailure {
-                url: plan[idx].expr.to_string(),
-                error: "download worker exited without a result".to_string(),
-            }),
+            None => {
+                failed_statement_indices.push(idx);
+                failed.push(DownloadFailure {
+                    url: plan[idx].expr.to_string(),
+                    error: "download worker exited without a result".to_string(),
+                });
+            }
         }
     }
 
@@ -621,6 +651,7 @@ async fn run_download_plan_with_env_and_progress(
         downloaded_files,
         warnings,
         failed,
+        failed_statement_indices,
         add_summary,
     })
 }
