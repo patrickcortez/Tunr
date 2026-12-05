@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/Tunr-Icon.png" alt="Tunr icon" width="128" />
+</p>
+
 # Tunr
 
 A fast, cross-platform command-line music player with a background playback daemon, `yt-dlp` search/preview/download integration, an interactive terminal UI (TUI) with colored ASCII video preview, and a native shared-library plugin system.
@@ -31,10 +35,13 @@ cargo install --git https://github.com/patrickcortez/Tunr.git --locked
 If you have [`just`](https://github.com/casey/just) or `make` installed, you can also manage source builds with the repository recipes:
 
 ```bash
-just install    # or: make install
-just update     # rebuild and overwrite existing install (`--force`)
-just uninstall  # uninstall `tunr`
+just install          # or: make install (also installs Linux desktop entry & icon)
+just install-desktop  # or: make install-desktop (Linux icon & .desktop entry only)
+just update           # rebuild and overwrite existing install (`--force`)
+just uninstall        # uninstall `tunr` (and removes Linux desktop entry & icon)
 ```
+
+On Windows, `build.rs` automatically embeds `assets/Tunr-Icon.ico` into the compiled `tunr.exe` executable.
 
 To build locally without installing globally:
 
@@ -98,6 +105,7 @@ Then launch the interactive TUI or use CLI subcommands:
 
 ```bash
 tunr                  # Launch interactive TUI (same as `tunr tui`)
+tunr help-tui         # Browse full scrollable command & flag reference
 tunr search "lofi"    # Search YouTube interactively (p: preview, d: download, l: queue)
 tunr preview <URL>    # Stream audio & colored ASCII video without downloading
 tunr download         # Download tracks queued via `tunr search -l` and auto-clear the list
@@ -126,6 +134,7 @@ tunr download         # Download tracks queued via `tunr search -l` and auto-cle
 | `tunr theme <list\|set <name>\|current\|path>` | List, switch, inspect, or locate TUI color themes (`themes.json`) |
 | `tunr plugin <list\|install\|remove\|enable\|disable\|info\|path>` | Manage native shared-library command plugins (`.dll` / `.so` / `.dylib`) |
 | `tunr daemon stop` | Gracefully stop the background playback daemon |
+| `tunr help-tui [COMMAND]` | Open an interactive scrollable help browser with full flags, descriptions, usages, and examples (optionally jumping to `[COMMAND]`) |
 | `tunr version` | Print version information |
 
 ## `tunr add`
@@ -385,7 +394,7 @@ Launch the full-screen player UI with `tunr` (or `tunr tui`):
 
 ## Themes
 
-Tunr's interactive TUIs (`tunr`, `tunr search`, `tunr preview`, and `tunr download`) support customizable color themes stored in `themes.json`:
+Tunr's interactive TUIs (`tunr`, `tunr help-tui`, `tunr search`, `tunr preview`, and `tunr download`) support customizable color themes stored in `themes.json`:
 
 - **File location**: Workspace `<working-dir>/config/themes.json` (seeded on `tunr init`), falling back to your global config directory (`$XDG_CONFIG_HOME/tunr/themes.json`, `~/.config/tunr/themes.json`, `~/Library/Application Support/tunr/themes.json` on macOS, or `%APPDATA%\tunr\themes.json` on Windows) when no workspace `themes.json` exists.
 - **Built-in themes**: `tunr-dark` (default, preserves your terminal background via `"reset"`), `tunr-light`, `rose-pine`, `nord`, and `dracula`.

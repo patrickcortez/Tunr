@@ -45,16 +45,24 @@ run *args:
 _stop-daemon:
     @{{ if os_family() == "windows" { "if (Get-Command tunr -ErrorAction SilentlyContinue) { try { tunr daemon stop } catch {} }; exit 0" } else { "if command -v tunr >/dev/null 2>&1; then tunr daemon stop || true; fi" } }}
 
-# Install tunr binary via cargo install
-install:
+# Install Linux desktop entry and icon into XDG_DATA_HOME (~/.local/share)
+install-desktop:
+    @{{ if os() == "linux" { 'if [ -z "${TERMUX_VERSION:-}" ]; then data_dir="${XDG_DATA_HOME:-$HOME/.local/share}"; install -Dm644 assets/Tunr-Icon.png "$data_dir/icons/hicolor/512x512/apps/tunr.png"; install -Dm644 assets/tunr.desktop "$data_dir/applications/tunr.desktop"; if command -v gtk-update-icon-cache >/dev/null 2>&1; then gtk-update-icon-cache -f -t "$data_dir/icons/hicolor" >/dev/null 2>&1 || true; fi; if command -v update-desktop-database >/dev/null 2>&1; then update-desktop-database "$data_dir/applications" >/dev/null 2>&1 || true; fi; fi' } else { "exit 0" } }}
+
+# Remove Linux desktop entry and icon from XDG_DATA_HOME (~/.local/share)
+uninstall-desktop:
+    @{{ if os() == "linux" { 'if [ -z "${TERMUX_VERSION:-}" ]; then data_dir="${XDG_DATA_HOME:-$HOME/.local/share}"; rm -f "$data_dir/icons/hicolor/512x512/apps/tunr.png" "$data_dir/applications/tunr.desktop"; if command -v gtk-update-icon-cache >/dev/null 2>&1; then gtk-update-icon-cache -f -t "$data_dir/icons/hicolor" >/dev/null 2>&1 || true; fi; if command -v update-desktop-database >/dev/null 2>&1; then update-desktop-database "$data_dir/applications" >/dev/null 2>&1 || true; fi; fi' } else { "exit 0" } }}
+
+# Install tunr binary via cargo install (and desktop icon on Linux)
+install: install-desktop
     {{cargo}} install --path . --locked
 
-# Rebuild and reinstall tunr binary (--force)
-update: _stop-daemon
+# Rebuild and reinstall tunr binary (--force, refreshing desktop icon on Linux)
+update: _stop-daemon install-desktop
     {{cargo}} install --path . --locked --force
 
-# Uninstall tunr binary
-uninstall: _stop-daemon
+# Uninstall tunr binary (and desktop icon on Linux)
+uninstall: _stop-daemon uninstall-desktop
     {{cargo}} uninstall tunr
 
 # Remove Cargo build artifacts

@@ -112,6 +112,14 @@ pub enum RawCommand {
     /// Launch interactive TUI mode (also default when no subcommand is given)
     Tui,
 
+    /// Open an interactive scrollable help page with detailed command flags and usages
+    #[command(name = "help-tui")]
+    HelpTui {
+        /// Optional command name to jump directly to in the help page
+        #[arg(value_name = "COMMAND")]
+        command: Option<String>,
+    },
+
     /// Print version information
     Version,
 
@@ -497,6 +505,9 @@ pub enum Command {
         path: PathBuf,
     },
     Tui,
+    HelpTui {
+        command: Option<String>,
+    },
     Version,
     Play {
         query: PlayQuery,
@@ -889,6 +900,12 @@ fn validate_cli(cli: Cli) -> Result<Command> {
             Ok(Command::Init { path })
         }
         RawCommand::Tui => Ok(Command::Tui),
+        RawCommand::HelpTui { command } => {
+            let trimmed = command
+                .map(|c| c.trim().to_string())
+                .filter(|c| !c.is_empty());
+            Ok(Command::HelpTui { command: trimmed })
+        }
         RawCommand::Version => Ok(Command::Version),
         RawCommand::Play {
             target,
@@ -1512,7 +1529,7 @@ where
     if matches!(token, "__daemon" | "-V" | "--version") {
         return false;
     }
-    if matches!(token, "-h" | "--help" | "help" | "plugin") {
+    if matches!(token, "-h" | "--help" | "help" | "help-tui" | "plugin") {
         return true;
     }
     !builtin_subcommand_names().contains(token)
@@ -3812,6 +3829,7 @@ mod tests {
 
         assert!(needs_plugin_discovery(["tunr", "--help"]));
         assert!(needs_plugin_discovery(["tunr", "help"]));
+        assert!(needs_plugin_discovery(["tunr", "help-tui"]));
         assert!(needs_plugin_discovery(["tunr", "plugin", "list"]));
         assert!(needs_plugin_discovery(["tunr", "hello", "--name", "Ada"]));
     }
@@ -3956,5 +3974,23 @@ mod tests {
                 "expected InvalidArg for {invalid:?}"
             );
         }
+    }
+
+    #[test]
+    fn help_tui_parses_with_and_without_command_target() {
+        assert_eq!(
+            parse_cli_from(["tunr", "help-tui"]).unwrap(),
+            Command::HelpTui { command: None }
+        );
+        assert_eq!(
+            parse_cli_from(["tunr", "help-tui", "preview"]).unwrap(),
+            Command::HelpTui {
+                command: Some("preview".to_string())
+            }
+        );
+        assert_eq!(
+            parse_cli_from(["tunr", "help-tui", "   "]).unwrap(),
+            Command::HelpTui { command: None }
+        );
     }
 }

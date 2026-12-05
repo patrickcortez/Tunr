@@ -13,7 +13,7 @@ use tunr::paths::{self, AppPaths};
 use tunr::plugin::registry::PluginRegistry;
 use tunr::plugin::{self, PluginExecOutcome};
 use tunr::theme::{DEFAULT_THEME_NAME, Theme, ThemesFile};
-use tunr::{daemon, download, download_tui, preview, search, search_tui, tui};
+use tunr::{daemon, download, download_tui, help_tui, preview, search, search_tui, tui};
 
 #[tokio::main]
 async fn main() {
@@ -67,6 +67,27 @@ async fn run() -> Result<i32> {
     match command {
         Command::Version => {
             println!("tunr {}", env!("CARGO_PKG_VERSION"));
+            return Ok(0);
+        }
+        Command::HelpTui { command } => {
+            if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+                return Err(TunrError::InvalidArg(
+                    "`tunr help-tui` requires an interactive terminal (stdin/stdout TTY)"
+                        .to_string(),
+                ));
+            }
+            let paths_opt = run_blocking(|| Ok(AppPaths::resolve().ok())).await?;
+            let theme_outcome = run_blocking(move || {
+                Ok(paths::load_active_theme_for_paths(paths_opt.as_ref()))
+            })
+            .await?;
+            help_tui::run_help_tui(
+                plugin_registry.active_commands(),
+                command,
+                theme_outcome.theme,
+                theme_outcome.warning,
+            )
+            .await?;
             return Ok(0);
         }
         Command::Init { path } => {
@@ -351,6 +372,7 @@ async fn run_workspace_command(command: Command) -> Result<()> {
     let paths = run_blocking(AppPaths::resolve).await?;
     match command {
         Command::Version
+        | Command::HelpTui { .. }
         | Command::Init { .. }
         | Command::Daemon(_)
         | Command::Search(_)

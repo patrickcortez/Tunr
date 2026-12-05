@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Tunr
+GenericName=Terminal Music Player
+Comment=Command-line music player with interactive TUI
+Exec=tunr
+Icon=tunr
+Terminal=true
+Categories=AudioVideo;Audio;Player;ConsoleOnly;
+Keywords=music;audio;player;tui;cli;yt-dlp;

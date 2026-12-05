@@ -4,6 +4,7 @@ pub mod daemon;
 pub mod download;
 pub mod download_tui;
 pub mod error;
+pub mod help_tui;
 pub mod ipc;
 pub mod library;
 pub mod link;
